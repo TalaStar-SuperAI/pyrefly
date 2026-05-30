@@ -5,6 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::ops::Deref;
 use std::sync::Arc;
@@ -15,11 +16,16 @@ use pyrefly_python::ast::Ast;
 use pyrefly_python::dunder;
 use pyrefly_python::module_path::ModuleStyle;
 use pyrefly_python::short_identifier::ShortIdentifier;
+use pyrefly_types::callable::FuncId;
+use pyrefly_types::callable::IdentityIgnored;
 use pyrefly_types::callable::Params;
 use pyrefly_types::callable::PlaceholderBodyKind;
 use pyrefly_types::class::Class;
 use pyrefly_types::class::ClassType;
 use pyrefly_types::dimension::SizeExpr;
+use pyrefly_types::meta_shape_dsl::ShapeDslFunction;
+use pyrefly_types::meta_shape_dsl::ShapeTransform;
+use pyrefly_types::meta_shape_dsl::validate_shape_dsl_functions;
 use pyrefly_types::quantified::Quantified;
 use pyrefly_types::quantified::QuantifiedOrigin;
 use pyrefly_types::type_var::Restriction;
@@ -28,7 +34,6 @@ use pyrefly_types::types::BoundMethod;
 use pyrefly_types::types::BoundMethodType;
 use pyrefly_types::types::TParams;
 use pyrefly_types::types::TParamsSource;
-use pyrefly_types::types::Union;
 use pyrefly_util::display::pluralize;
 use pyrefly_util::owner::Owner;
 use pyrefly_util::prelude::SliceExt;
@@ -436,6 +441,8 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
         legacy_tparams: &[Idx<KeyLegacyTypeParam>],
         module_style: ModuleStyle,
         outer_funcs: Option<Name>,
+        shape_dsl_def: Option<Arc<ShapeDslFunction>>,
+        uses_shape_dsl_ir_name: Option<ShortIdentifier>,
         errors: &ErrorCollector,
     ) -> Arc<UndecoratedFunction> {
         let defining_cls = class_key.and_then(|k| self.get_idx(*k).0.dupe());
@@ -537,13 +544,71 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
         tparams.extend(legacy_tparams);
         let tparams = self.validated_tparams(def.range, tparams, TParamsSource::Function, errors);
 
-        let kind = FunctionKind::from_name(
-            self.module().dupe(),
-            defining_cls.clone(),
-            &def.name.id,
-            Some(def_index),
-            outer_funcs,
-        );
+        let kind = if let Some(dsl_fn) = shape_dsl_def {
+            // Build the transitive closure of helper functions this DSL function calls,
+            // then validate cross-function call signatures.
+            let module_dsl_fns = self.bindings().metadata().shape_dsl_functions();
+            let fn_closure = compute_transitive_helpers(&dsl_fn, module_dsl_fns);
+            if let Err(type_errors) = validate_shape_dsl_functions(&fn_closure) {
+                for err in &type_errors {
+                    self.error(
+                        errors,
+                        err.range,
+                        ErrorKind::InvalidArgument,
+                        format!("@shape_dsl_function type error: {}", err.message),
+                    );
+                }
+                // Fall back to a normal function — the DSL evaluator must
+                // never run on a program that failed type checking.
+                FunctionKind::from_name(
+                    self.module().dupe(),
+                    defining_cls.clone(),
+                    &def.name.id,
+                    Some(def_index),
+                    outer_funcs,
+                )
+            } else {
+                let func_id = Arc::new(FuncId {
+                    module: self.module().dupe(),
+                    cls: defining_cls.clone(),
+                    name: def.name.id.clone(),
+                    def_index: Some(def_index),
+                    outer_funcs,
+                });
+                FunctionKind::ShapeDsl(func_id, dsl_fn, IdentityIgnored(fn_closure))
+            }
+        } else {
+            FunctionKind::from_name(
+                self.module().dupe(),
+                defining_cls.clone(),
+                &def.name.id,
+                Some(def_index),
+                outer_funcs,
+            )
+        };
+
+        // Resolve the IR function reference from @uses_shape_dsl(ir_fn) and
+        // populate `flags.shape_transform` with the DSL function it points to.
+        if let Some(ir_identifier) = uses_shape_dsl_ir_name {
+            let ir_type = self.get(&Key::BoundName(ir_identifier)).arc_clone_ty();
+            if let Type::Function(func) = &ir_type
+                && let FunctionKind::ShapeDsl(_, dsl_fn, fn_closure) = &func.metadata.kind
+            {
+                flags.shape_transform = Some(Arc::new(ShapeTransform {
+                    dsl_fn: dsl_fn.clone(),
+                    fn_closure: fn_closure.clone(),
+                }));
+            } else {
+                self.error(
+                    errors,
+                    ir_identifier.range(),
+                    ErrorKind::InvalidArgument,
+                    "`@uses_shape_dsl` argument does not resolve to a `@shape_dsl_function`"
+                        .to_owned(),
+                );
+            }
+        }
+
         let metadata = FuncMetadata { kind, flags };
 
         Arc::new(UndecoratedFunction {
@@ -594,15 +659,17 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
             }
             if p.annotation().is_none() {
                 let name = p.name().as_str();
-                self.error(
-                    errors,
-                    p.name().range(),
-                    ErrorKind::ImplicitAnyParameter,
-                    format!(
-                        "`{}` is missing an annotation for parameter `{name}`",
-                        stmt.name
-                    ),
-                );
+                if !Ast::is_intentionally_unused(name) {
+                    self.error(
+                        errors,
+                        p.name().range(),
+                        ErrorKind::ImplicitAnyParameter,
+                        format!(
+                            "`{}` is missing an annotation for parameter `{name}`",
+                            stmt.name
+                        ),
+                    );
+                }
             }
         }
         // Only validate TypeGuard/TypeIs functions when they have an explicit return annotation.
@@ -785,6 +852,11 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
             {
                 Some(SpecialDecorator::DataclassTransformCall(&call.keywords))
             }
+            _ if let Type::KwCall(call) = &decorator.ty
+                && call.has_function_kind(FunctionKind::UsesShapeDsl) =>
+            {
+                Some(SpecialDecorator::UsesShapeDsl)
+            }
             Some(CalleeKind::Class(ClassKind::EnumNonmember)) => {
                 Some(SpecialDecorator::EnumNonmember)
             }
@@ -871,6 +943,13 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
             }
             SpecialDecorator::AbstractMethod => {
                 flags.is_abstract_method = true;
+                true
+            }
+            SpecialDecorator::UsesShapeDsl => {
+                // The actual shape_transform flag is populated after the decorator
+                // loop in undecorated_function, where uses_shape_dsl_ir_name is
+                // available. Returning true here just filters the decorator out of
+                // the list so it doesn't go through the generic decorator pipeline.
                 true
             }
             _ => false,
@@ -1287,10 +1366,14 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
     ///   [T1](x: T1, y: T1) -> ([T2](T2) -> T2)
     fn move_return_tparams_of_type(&self, ty: Type) -> Type {
         match ty {
-            Type::Forall(box Forall {
-                tparams,
-                body: Forallable::Function(func),
-            }) => {
+            Type::Forall(f) if let Forallable::Function(_) = &f.body => {
+                let Forall {
+                    tparams,
+                    body: Forallable::Function(func),
+                } = *f
+                else {
+                    unreachable!("guarded above")
+                };
                 let (tparams, signature) =
                     self.move_return_tparams_of_signature(tparams, func.signature);
                 Forallable::Function(Function {
@@ -1299,10 +1382,14 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                 })
                 .forall(tparams)
             }
-            Type::Forall(box Forall {
-                tparams,
-                body: Forallable::Callable(signature),
-            }) => {
+            Type::Forall(f) if let Forallable::Callable(_) = &f.body => {
+                let Forall {
+                    tparams,
+                    body: Forallable::Callable(signature),
+                } = *f
+                else {
+                    unreachable!("guarded above")
+                };
                 let (tparams, signature) =
                     self.move_return_tparams_of_signature(tparams, signature);
                 Forallable::Callable(signature).forall(tparams)
@@ -1318,9 +1405,7 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
     ) -> (Arc<TParams>, Callable) {
         let returns_callable = match &signature.ret {
             Type::Callable(_) => true,
-            Type::Union(box Union { members: ts, .. }) => {
-                ts.iter().any(|t| matches!(t, Type::Callable(_)))
-            }
+            Type::Union(f) => f.members.iter().any(|t| matches!(t, Type::Callable(_))),
             _ => false,
         };
         if !returns_callable {
@@ -1459,14 +1544,20 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                 signature: *c,
                 metadata: metadata.clone(),
             }),
-            Type::Forall(box Forall {
-                tparams,
-                body: Forallable::Callable(c),
-            }) => Forallable::Function(Function {
-                signature: c,
-                metadata: metadata.clone(),
-            })
-            .forall(tparams),
+            Type::Forall(f) if let Forallable::Callable(_) = &f.body => {
+                let Forall {
+                    tparams,
+                    body: Forallable::Callable(c),
+                } = *f
+                else {
+                    unreachable!("guarded above")
+                };
+                Forallable::Function(Function {
+                    signature: c,
+                    metadata: metadata.clone(),
+                })
+                .forall(tparams)
+            }
             // Callback protocol. We convert it to a function so we can add function metadata.
             Type::ClassType(cls)
                 if self
@@ -1565,7 +1656,7 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
         let new_tparams = Arc::new(TParams::new(relevant_tparams_vec));
         match inferred_ty {
             // Merge tparams from decoratee and inferred_ty.
-            Type::Forall(box forall) => {
+            Type::Forall(forall) => {
                 let mut merged_tparams = (*new_tparams).clone();
                 merged_tparams.extend(&forall.tparams);
                 forall.body.forall(Arc::new(merged_tparams))
@@ -1755,23 +1846,37 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                         metadata,
                     }),
                     Type::Function(function) => OverloadType::Function(*function),
-                    Type::Forall(box Forall {
-                        tparams,
-                        body: Forallable::Callable(callable),
-                    }) => OverloadType::Forall(Forall {
-                        tparams,
-                        body: Function {
-                            signature: callable,
-                            metadata,
-                        },
-                    }),
-                    Type::Forall(box Forall {
-                        tparams,
-                        body: Forallable::Function(func),
-                    }) => OverloadType::Forall(Forall {
-                        tparams,
-                        body: func,
-                    }),
+                    Type::Forall(f) if matches!(f.body, Forallable::Callable(_)) => {
+                        // Repeated match because pattern guards cannot move out of bindings.
+                        let Forall {
+                            tparams,
+                            body: Forallable::Callable(callable),
+                        } = *f
+                        else {
+                            unreachable!("guarded by matches! above")
+                        };
+                        OverloadType::Forall(Forall {
+                            tparams,
+                            body: Function {
+                                signature: callable,
+                                metadata,
+                            },
+                        })
+                    }
+                    Type::Forall(f) if matches!(f.body, Forallable::Function(_)) => {
+                        // Repeated match because pattern guards cannot move out of bindings.
+                        let Forall {
+                            tparams,
+                            body: Forallable::Function(func),
+                        } = *f
+                        else {
+                            unreachable!("guarded by matches! above")
+                        };
+                        OverloadType::Forall(Forall {
+                            tparams,
+                            body: func,
+                        })
+                    }
                     Type::Any(any_style) => OverloadType::Function(Function {
                         signature: Callable::ellipsis(any_style.propagate()),
                         metadata,
@@ -1838,7 +1943,7 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
     fn subst_function(&self, tparams: &TParams, func: Function) -> Function {
         let mp = tparams
             .as_vec()
-            .map(|p| (p, p.bound_type(self.stdlib, self.heap)));
+            .map(|p| (p, p.upper_bound(self.stdlib, self.heap)));
         match self
             .heap
             .mk_function(func)
@@ -1956,7 +2061,7 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                     ))
                 },
             );
-            if let Err(specialization_errors) = self.solver().finish_quantified(vs, false) {
+            if let Err(specialization_errors) = self.finish_quantified(vs, false) {
                 let mut builder = errors.error_builder(
                     *range,
                     ErrorKind::InconsistentOverload,
@@ -2130,7 +2235,28 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
         m: &BoundMethod,
         is_subset: &mut dyn FnMut(&Type, &Type) -> bool,
     ) -> Option<Type> {
-        self.bind_bound_method_type(&m.func, &m.obj, false, is_subset)
+        // Skip instantiation when binding a classmethod whose tparams reference the class's own
+        // tparams, otherwise those class tparams would be erased to `Unknown` in the resulting callable.
+        let skip_instantiation = if let Type::ClassDef(cls) = &m.obj {
+            let class_tparams = self.get_class_tparams(cls);
+            let class_tparams = class_tparams.iter().collect::<SmallSet<_>>();
+            let uses_class_tparam =
+                |tparams: &TParams| tparams.iter().any(|tp| class_tparams.contains(tp));
+            !class_tparams.is_empty()
+                && match &m.func {
+                    BoundMethodType::Function(_) => false,
+                    BoundMethodType::Forall(forall) => uses_class_tparam(&forall.tparams),
+                    BoundMethodType::Overload(overload) => {
+                        overload.signatures.iter().any(|sig| match sig {
+                            OverloadType::Function(_) => false,
+                            OverloadType::Forall(forall) => uses_class_tparam(&forall.tparams),
+                        })
+                    }
+                }
+        } else {
+            false
+        };
+        self.bind_bound_method_type(&m.func, &m.obj, skip_instantiation, is_subset)
     }
 
     pub fn bind_dunder_new(&self, t: &Type, cls: ClassType) -> Option<Type> {
@@ -2427,7 +2553,7 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
         {
             let cls_name = cls.name();
             match cls_ty {
-                Type::Type(box Type::ClassType(inner_cls)) => {
+                Type::Type(f) if let Type::ClassType(inner_cls) = &**f => {
                     // Skipping validation for protocols is on par with Pyright's behavior.
                     // TODO: we could consider checking structural subtyping here.
                     if inner_cls.name() != cls_name
@@ -2451,9 +2577,9 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                 // allow Any, type[Any], type[Self], type[TypeVar], and bare TypeVar
                 // (bare TypeVar is allowed because it may have a `type[X]` bound,
                 // e.g. `TCls = TypeVar("TCls", bound=type["Foo"])`)
-                Type::Type(box Type::SelfType(_) | box Type::Quantified(_) | box Type::Any(_))
-                | Type::Any(_)
-                | Type::Quantified(_) => {}
+                Type::Type(f)
+                    if matches!(&**f, Type::SelfType(_) | Type::Quantified(_) | Type::Any(_)) => {}
+                Type::Any(_) | Type::Quantified(_) => {}
                 _ => {
                     errors
                         .error_builder(
@@ -2469,4 +2595,35 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
             }
         }
     }
+}
+
+/// Compute the transitive closure of DSL helper functions called by `root`.
+///
+/// Starting from `root`, follows `call_targets()` through `module_dsl_fns`
+/// to collect every user-defined function reachable from `root`. The result
+/// always includes `root` itself as the first element.
+fn compute_transitive_helpers(
+    root: &Arc<ShapeDslFunction>,
+    module_dsl_fns: &[(Name, Arc<ShapeDslFunction>)],
+) -> Arc<Vec<Arc<ShapeDslFunction>>> {
+    let mut closure: Vec<Arc<ShapeDslFunction>> = vec![Arc::clone(root)];
+    let mut visited: HashSet<String> = HashSet::new();
+    visited.insert(root.name().to_owned());
+
+    let mut queue: Vec<String> = root.call_targets().into_iter().collect();
+    while let Some(name) = queue.pop() {
+        if !visited.insert(name.clone()) {
+            continue;
+        }
+        if let Some((_, dsl_fn)) = module_dsl_fns.iter().find(|(n, _)| n.as_str() == name) {
+            closure.push(Arc::clone(dsl_fn));
+            for target in dsl_fn.call_targets() {
+                if !visited.contains(&target) {
+                    queue.push(target);
+                }
+            }
+        }
+    }
+
+    Arc::new(closure)
 }

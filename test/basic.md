@@ -34,11 +34,8 @@ $ touch $TMPDIR/pyrefly.toml && \
 ## No errors on our Python code
 
 ```scrut {output_stream: stderr}
-$ $PYREFLY check $PYREFLY_PY
+$ touch $(dirname $PYREFLY_PY)/pyrefly.toml && $PYREFLY check $PYREFLY_PY
  INFO 0 errors
-No `pyrefly.toml` found — using preset `basic`.
-Run `pyrefly init` to continue setting up Pyrefly.
-Docs: * (glob)
 [0]
 ```
 

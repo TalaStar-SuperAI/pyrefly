@@ -23,17 +23,16 @@ $ touch $TMPDIR/pyrefly.toml && \
 > echo "x: str = 12" > $TMPDIR/shown1.py && \
 > echo "import shown1; y: int = shown1.x" > $TMPDIR/shown2.py && \
 > $PYREFLY check --python-version 3.13.0 $TMPDIR/shown2.py --check-all --output-format=min-text --min-severity=warn
- WARN ast.pyi:1113:10-11: `Constant.n` is deprecated [deprecated]
- WARN ast.pyi:1113:10-18: `Constant.n` is deprecated [deprecated]
- WARN ast.pyi:1123:10-11: `Constant.s` is deprecated [deprecated]
- WARN ast.pyi:1123:10-18: `Constant.s` is deprecated [deprecated]
- WARN importlib/abc.pyi:184:9-41: `ResourceReader` is deprecated [deprecated]
- WARN importlib/resources/__init__.pyi:51:9-29: `contents` is deprecated [deprecated]
- WARN importlib/resources/__init__.pyi:84:41-73: `ResourceReader` is deprecated [deprecated]
+ WARN ast.pyi:1110:10-11: `Constant.n` is deprecated [deprecated]
+ WARN ast.pyi:1110:10-18: `Constant.n` is deprecated [deprecated]
+ WARN ast.pyi:1121:10-11: `Constant.s` is deprecated [deprecated]
+ WARN ast.pyi:1121:10-18: `Constant.s` is deprecated [deprecated]
+ WARN importlib/abc.pyi:147:9-41: `ResourceReader` is deprecated [deprecated]
+ WARN importlib/resources/__init__.pyi:49:9-29: `contents` is deprecated [deprecated]
+ WARN importlib/resources/__init__.pyi:79:41-73: `ResourceReader` is deprecated [deprecated]
  WARN importlib/resources/_common.pyi:8:41-55: `ResourceReader` is deprecated [deprecated]
 */shown*.py:1:* (glob)
 */shown*.py:1:* (glob)
- WARN typing_extensions.pyi:65:5-55: `no_type_check_decorator` is deprecated [deprecated]
 [1]
 ```
 
@@ -116,5 +115,14 @@ $ touch $TMPDIR/pyrefly.toml && \
 * (glob+)
 *INFO revealed type: tuple[Unknown, Module[compiled.b], Module[c], Unknown]* (glob)
 * (glob+)
+[1]
+```
+
+## `--min-severity warn` causes nonzero exit on warnings
+
+```scrut
+$ echo "x: str = 0" > $TMPDIR/test.py && \
+> $PYREFLY check $TMPDIR/test.py --warn=bad-assignment --min-severity=warn --output-format=min-text
+ WARN */test.py:1:10-11: `Literal[0]` is not assignable to `str` [bad-assignment] (glob)
 [1]
 ```

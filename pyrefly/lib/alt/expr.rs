@@ -33,7 +33,6 @@ use pyrefly_types::typed_dict::ExtraItems;
 use pyrefly_types::typed_dict::TypedDict;
 use pyrefly_types::typed_dict::TypedDictField;
 use pyrefly_types::types::Forallable;
-use pyrefly_types::types::Union;
 use pyrefly_util::owner::Owner;
 use pyrefly_util::prelude::SliceExt;
 use pyrefly_util::prelude::VecExt;
@@ -69,6 +68,7 @@ use vec1::vec1;
 use crate::alt::answers::LookupAnswer;
 use crate::alt::answers_solver::AnswersSolver;
 use crate::alt::callable::CallArg;
+use crate::alt::class::typed_dict::TypedDictErrorKind;
 use crate::alt::nn_module_specials::is_nn_module_dict;
 use crate::alt::solve::TypeFormContext;
 use crate::alt::unwrap::HintRef;
@@ -162,14 +162,16 @@ enum ConditionRedundantReason {
     EnumLiteral(Name, Name),
     Function(ModuleName, FunctionKind),
     Class(Name),
+    /// Instance of a class that defines neither `__bool__` nor `__len__`, so always truthy
+    InstanceAlwaysTruthy(Name),
 }
 
 impl ConditionRedundantReason {
     fn equivalent_boolean(&self) -> Option<bool> {
         match self {
-            ConditionRedundantReason::Function(..) | ConditionRedundantReason::Class(..) => {
-                Some(true)
-            }
+            ConditionRedundantReason::Function(..)
+            | ConditionRedundantReason::Class(..)
+            | ConditionRedundantReason::InstanceAlwaysTruthy(..) => Some(true),
             ConditionRedundantReason::IntLiteral(b)
             | ConditionRedundantReason::StrLiteral(b)
             | ConditionRedundantReason::BytesLiteral(b) => Some(*b),
@@ -199,6 +201,9 @@ impl ConditionRedundantReason {
             }
             ConditionRedundantReason::Class(name) => {
                 format!("Class name `{name}` used as condition")
+            }
+            ConditionRedundantReason::InstanceAlwaysTruthy(name) => {
+                format!("Instance of `{name}` used as condition")
             }
         }
     }
@@ -506,7 +511,8 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                         if let Some(hint) = cur_hint {
                             // Ensure no param vars are pinned to unfinished Variable::Quantified.
                             // Since lambda parameters are unannotated, the specialization errors can be ignored.
-                            let _specialization_errors = self.solver().finish_all_quantified(hint);
+                            let _specialization_errors =
+                                self.solver().finish_all_quantified(hint, self.type_order());
                         }
                         let ret = self.expr_infer_type_no_trace(
                             &lambda.body,
@@ -631,7 +637,12 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                             .map(|hint| HintRef::new(value_hint, hint.errors()))
                     });
                     self.ifs_infer(&x.generators, errors);
-                    let key_ty = self.expr_infer_with_hint_promote(&x.key, key_hint, errors);
+                    // `key` is only `None` for a syntactically invalid dict comprehension
+                    // (parser error recovery); the parser already reports the syntax error.
+                    let key_ty = match &x.key {
+                        Some(key) => self.expr_infer_with_hint_promote(key, key_hint, errors),
+                        None => self.heap.mk_any_error(),
+                    };
                     let value_ty = self.expr_infer_with_hint_promote(&x.value, value_hint, errors);
                     self.heap.mk_class_type(self.stdlib.dict(key_ty, value_ty))
                 },
@@ -679,6 +690,10 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                     return ty;
                 }
                 let callee_ty = self.expr_infer(&x.func, errors);
+                self.check_pytorch_tensor_item_call(x, &callee_ty, errors);
+                self.check_pytorch_tensor_cuda_call(x, &callee_ty, errors);
+                self.check_pytorch_print_tensor(x, &callee_ty, errors);
+                self.check_pytorch_redundant_to_call(x, &callee_ty, errors);
                 if let Some(d) = self.call_to_dict(&callee_ty, &x.arguments) {
                     self.dict_infer(&d, hint, x.range, errors)
                 } else if let Some((obj_ty, key)) =
@@ -804,6 +819,217 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
         }
     }
 
+    /// Warn when `.item()` is called on a `torch.Tensor`. This forces GPU→CPU
+    /// synchronization, stalling the training loop until all pending GPU ops finish.
+    fn check_pytorch_tensor_item_call(
+        &self,
+        x: &ExprCall,
+        callee_ty: &Type,
+        errors: &ErrorCollector,
+    ) {
+        let Expr::Attribute(attr_expr) = &*x.func else {
+            return;
+        };
+        if attr_expr.attr.id.as_str() != "item" {
+            return;
+        }
+        if !x.arguments.is_empty() {
+            return;
+        }
+        // Extract the receiver type from the already-resolved BoundMethod
+        // rather than re-inferring the base expression.
+        let is_tensor = if let Type::BoundMethod(bm) = callee_ty {
+            matches!(&bm.obj, Type::Tensor(_))
+                || matches!(&bm.obj, Type::ClassType(ct) if ct.has_qname("torch", "Tensor"))
+        } else {
+            false
+        };
+        if is_tensor {
+            errors
+                .error_builder(
+                    x.range(),
+                    ErrorKind::PytorchEfficiencyLintItemCall,
+                    "`Tensor.item()` causes implicit GPU-to-CPU synchronization".to_owned(),
+                )
+                .with_detail(
+                    "This call blocks until all pending GPU operations complete, \
+                     which can reduce GPU utilization from >90% to under 50%. \
+                     Consider `tensor[0]` for scalar tensors, accumulate values \
+                     on the GPU with `torch.sum()`, or defer `.item()` to outside \
+                     the training loop."
+                        .to_owned(),
+                )
+                .emit();
+        }
+    }
+
+    /// Warn when `.cuda()` is called on a `torch.Tensor`. This hard-codes the
+    /// target device; `.to(device)` is preferred for device-agnostic code.
+    fn check_pytorch_tensor_cuda_call(
+        &self,
+        x: &ExprCall,
+        callee_ty: &Type,
+        errors: &ErrorCollector,
+    ) {
+        let Expr::Attribute(attr_expr) = &*x.func else {
+            return;
+        };
+        if attr_expr.attr.id.as_str() != "cuda" {
+            return;
+        }
+        if !x.arguments.is_empty() {
+            return;
+        }
+        let is_tensor = if let Type::BoundMethod(bm) = callee_ty {
+            matches!(&bm.obj, Type::Tensor(_))
+                || matches!(&bm.obj, Type::ClassType(ct) if ct.has_qname("torch", "Tensor"))
+        } else {
+            false
+        };
+        if is_tensor {
+            errors
+                .error_builder(
+                    x.range(),
+                    ErrorKind::PytorchEfficiencyLintCudaCall,
+                    "`Tensor.cuda()` hard-codes the target device".to_owned(),
+                )
+                .with_detail(
+                    "Use `.to(device)` instead so your code works on any \
+                     accelerator (CUDA, XPU, MPS, etc.). For example: \
+                     `tensor.to(device)` where `device` is set at the top of \
+                     your script."
+                        .to_owned(),
+                )
+                .emit();
+        }
+    }
+
+    /// Warn when a `torch.Tensor` is passed to `print()`. This triggers
+    /// `__repr__`, which forces GPU→CPU synchronization.
+    fn check_pytorch_print_tensor(&self, x: &ExprCall, _callee_ty: &Type, errors: &ErrorCollector) {
+        let Expr::Name(name) = &*x.func else {
+            return;
+        };
+        if name.id.as_str() != "print" {
+            return;
+        }
+        for arg in &x.arguments.args {
+            // Only check simple name references to avoid re-inferring complex
+            // expressions (which could produce duplicate diagnostics).
+            let Expr::Name(_) = arg else {
+                continue;
+            };
+            let arg_ty = self.expr_infer(arg, errors);
+            let is_tensor = matches!(&arg_ty, Type::Tensor(_))
+                || matches!(&arg_ty, Type::ClassType(ct) if ct.has_qname("torch", "Tensor"));
+            if is_tensor {
+                errors
+                    .error_builder(
+                        arg.range(),
+                        ErrorKind::PytorchEfficiencyLintPrintTensor,
+                        "printing a `Tensor` causes implicit GPU-to-CPU synchronization".to_owned(),
+                    )
+                    .with_detail(
+                        "The `print()` call triggers `Tensor.__repr__()`, which \
+                         transfers data from GPU to CPU and blocks until all pending \
+                         GPU operations complete. Use `print(tensor.shape)` to inspect \
+                         metadata without synchronizing, or guard with \
+                         `if DEBUG: print(tensor)`."
+                            .to_owned(),
+                    )
+                    .emit();
+            }
+        }
+    }
+
+    /// Warn when `.to(device)` is called on a tensor returned by a factory function
+    /// like `torch.zeros()` that already accepts a `device=` parameter. Passing
+    /// `device=` directly avoids allocating on CPU and then copying to the target device.
+    fn check_pytorch_redundant_to_call(
+        &self,
+        x: &ExprCall,
+        callee_ty: &Type,
+        errors: &ErrorCollector,
+    ) {
+        let Expr::Attribute(attr_expr) = &*x.func else {
+            return;
+        };
+        if attr_expr.attr.id.as_str() != "to" {
+            return;
+        }
+        if x.arguments.is_empty() {
+            return;
+        }
+        let is_tensor = if let Type::BoundMethod(bm) = callee_ty {
+            matches!(&bm.obj, Type::Tensor(_))
+                || matches!(&bm.obj, Type::ClassType(ct) if ct.has_qname("torch", "Tensor"))
+        } else {
+            false
+        };
+        if !is_tensor {
+            return;
+        }
+        let Expr::Call(base_call) = &*attr_expr.value else {
+            return;
+        };
+        let Expr::Attribute(factory_attr) = &*base_call.func else {
+            return;
+        };
+        let factory_name = factory_attr.attr.id.as_str();
+        const TENSOR_FACTORIES: &[&str] = &[
+            "zeros",
+            "ones",
+            "empty",
+            "randn",
+            "rand",
+            "full",
+            "arange",
+            "linspace",
+            "logspace",
+            "eye",
+            "zeros_like",
+            "ones_like",
+            "empty_like",
+            "randn_like",
+            "rand_like",
+            "full_like",
+        ];
+        if !TENSOR_FACTORIES.contains(&factory_name) {
+            return;
+        }
+        let Expr::Name(module_name) = &*factory_attr.value else {
+            return;
+        };
+        if module_name.id.as_str() != "torch" {
+            return;
+        }
+        // Don't fire if the factory already has `device=` — the `.to()` is
+        // likely a dtype cast (e.g., `torch.randn(..., device="cuda").to(torch.bfloat16)`).
+        let factory_has_device = base_call
+            .arguments
+            .keywords
+            .iter()
+            .any(|kw| kw.arg.as_ref().is_some_and(|id| id.as_str() == "device"));
+        if factory_has_device {
+            return;
+        }
+        errors
+            .error_builder(
+                x.range(),
+                ErrorKind::PytorchEfficiencyLintRedundantToCall,
+                format!(
+                    "`torch.{factory_name}(...).to(device)` creates the tensor on CPU \
+                     first, then copies it"
+                ),
+            )
+            .with_detail(format!(
+                "Pass `device=` directly to `torch.{factory_name}()` \
+                 to create the tensor on the target device and avoid a redundant copy. \
+                 For example: `torch.{factory_name}(..., device=device)`"
+            ))
+            .emit();
+    }
+
     fn tuple_infer(&self, x: &ExprTuple, hint: Option<HintRef>, errors: &ErrorCollector) -> Type {
         let owner = Owner::new();
         let (hint_ts, default_hint) = if let Some(hint) = &hint {
@@ -883,9 +1109,8 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                                 suffix.extend(elts)
                             }
                         }
-                        Type::Tuple(Tuple::Unpacked(box (pre, middle, suff)))
-                            if unbounded.is_empty() =>
-                        {
+                        Type::Tuple(Tuple::Unpacked(f)) if unbounded.is_empty() => {
+                            let (pre, middle, suff) = *f;
                             prefix.extend(pre);
                             suffix.extend(suff);
                             unbounded.push(middle);
@@ -975,9 +1200,9 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
     fn tuple_to_element_hints<'b>(&self, tup: &'b Tuple) -> (Vec<&'b Type>, Option<&'b Type>) {
         match tup {
             Tuple::Concrete(elts) => (elts.iter().collect(), None),
-            Tuple::Unpacked(box (prefix, _, _)) => {
+            Tuple::Unpacked(f) => {
                 // TODO: We should also contextually type based on the middle and suffix
-                (prefix.iter().collect(), None)
+                (f.0.iter().collect(), None)
             }
             Tuple::Unbounded(elt) => (Vec::new(), Some(elt)),
         }
@@ -1048,7 +1273,11 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
     /// Infers a type for a dictionary literal with the specified items & an optional contextual hint
     /// In order to preserve information about heterogeneous key/value types, we will infer an anonymous
     /// typed dict if the following conditions are met:
-    /// - there cannot already be a contextual hint
+    /// - there cannot already be a contextual hint, unless it is a bare partial placeholder and at
+    ///   least one literal value still contains an unpinned placeholder var (for example `[]` or
+    ///   `{}`). This lets `{"start": d, "tasks": []}` form an anonymous TypedDict so the open
+    ///   container can be pinned by later use, while still letting plain accumulator patterns like
+    ///   `d[k] = {"x": 1}` widen normally.
     /// - all the keys must be string literals
     /// - any unpacked value is also an anonymous typed dict
     /// - the dict cannot be empty
@@ -1062,6 +1291,12 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
         self.infer_with_decomposed_hint(
             hint,
             |hint| {
+                // A partial union member carries no structural information for dict decomposition.
+                // The lone-bare-partial case is handled later when deciding whether to form an
+                // anonymous TypedDict.
+                if self.solver().is_partial(hint) {
+                    return None;
+                }
                 let (key_hint, value_hint) = self.decompose_dict(hint);
                 if key_hint.is_none() && value_hint.is_none() {
                     None
@@ -1100,10 +1335,14 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
         } else {
             // Use a map to track fields by name so later fields override earlier ones
             let mut typed_dict_fields_map: SmallMap<Name, TypedDictField> = SmallMap::new();
+            let bare_partial_hint = matches!(hint, Some(hint) if matches!(hint.types(), [ty] if self.solver().is_partial(ty)));
             // We can create an anonymous typed dict if there's no hint, the size is reasonable,
-            // and all keys are string literals. Unpackings are resolved later - we only allow them
-            // if all unpackings resolve to anonymous typed dicts.
-            let mut can_create_anonymous_typed_dict = hint.is_none()
+            // and all keys are string literals. A bare partial hint from first-use inference is
+            // also allowed so heterogeneous literals like `{"start": d, "tasks": []}` can first
+            // form an anonymous TypedDict before the outer container pins their shape. Unpackings
+            // are resolved later - we only allow them if all unpackings resolve to anonymous typed
+            // dicts.
+            let mut can_create_anonymous_typed_dict = (hint.is_none() || bare_partial_hint)
                 && items.len() <= ANONYMOUS_TYPED_DICT_MAX_ITEMS
                 && items.iter().all(|item| {
                     item.key.is_none()
@@ -1112,6 +1351,9 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                             .as_ref()
                             .is_some_and(|k| k.as_string_literal_expr().is_some())
                 });
+            let has_non_none_value = items
+                .iter()
+                .any(|x| x.key.is_some() && !x.value.is_none_literal_expr());
             let mut key_tys = Vec::new();
             let mut value_tys = Vec::new();
             items.iter().for_each(|x| match &x.key {
@@ -1142,7 +1384,7 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                         typed_dict_fields_map.insert(
                             key_name,
                             TypedDictField {
-                                ty: if value_t.is_none() {
+                                ty: if value_t.is_none() && !has_non_none_value {
                                     self.heap.mk_union(vec![
                                         self.heap.mk_none(),
                                         self.solver()
@@ -1207,9 +1449,17 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                     }
                 }
             });
+            let any_field_has_open_placeholder = typed_dict_fields_map.values().any(|field| {
+                field
+                    .ty
+                    .collect_maybe_placeholder_vars()
+                    .iter()
+                    .any(|v| self.solver().var_is_partial(*v))
+            });
             if can_create_anonymous_typed_dict
                 && !typed_dict_fields_map.is_empty()
                 && typed_dict_fields_map.len() <= ANONYMOUS_TYPED_DICT_MAX_ITEMS
+                && (!bare_partial_hint || any_field_has_open_placeholder)
             {
                 let typed_dict_fields: Vec<_> = typed_dict_fields_map.into_iter().collect();
                 return self.heap.mk_typed_dict(TypedDict::Anonymous(Box::new(
@@ -1357,7 +1607,7 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
             // for the next one. Most useful for expressions like `optional_list or []`.
             let hint = hint.or_else(|| hint_acc.as_ref().map(HintRef::soft));
             let mut t = self.expr_infer_with_hint(value, hint, errors);
-            self.expand_vars_mut(&mut t);
+            self.expand_mut(&mut t);
             // If this is not the last entry, we have to make a type-dependent decision and also narrow the
             // result; both operations require us to force `Var` first or they become unpredictable.
             if i < last_index {
@@ -1983,9 +2233,8 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
             Type::ClassType(cls) | Type::SelfType(cls) => {
                 self.has_superclass(cls.class_object(), self.stdlib.enum_class().class_object())
             }
-            Type::Union(box Union {
-                members: variants, ..
-            }) => variants
+            Type::Union(f) => f
+                .members
                 .iter()
                 .all(|variant| self.is_enum_class_type(variant)),
             _ => false,
@@ -2169,7 +2418,9 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                         ))
                     }
                 }
-                Type::Type(box Type::Quantified(quantified)) if quantified.is_type_var() => {
+                Type::Type(f) if matches!(&*f, Type::Quantified(q) if q.is_type_var()) => {
+                    // Repeated match because pattern guards cannot move out of bindings.
+                    let Type::Quantified(quantified) = *f else { unreachable!("guarded by matches! above") };
                     let quantified = *quantified;
                     let base_display_ty =
                         self.heap.mk_type(self.heap.mk_quantified(quantified.clone()));
@@ -2222,7 +2473,7 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                         )
                     }
                 }
-                Type::Type(box Type::SpecialForm(special)) => {
+                Type::Type(f) if let Type::SpecialForm(special) = *f => {
                     self.apply_special_form(special, slice, range, errors)
                 }
                 Type::Tuple(ref tuple) => self.infer_tuple_subscript(
@@ -2294,21 +2545,23 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                     // E.g., Tensor[10, 20] has targs [10, 20]
                     let targs = cls.targs().as_slice();
 
-                    match targs {
-                        [] | [Type::Tuple(Tuple::Unbounded(box Type::Any(_)))] => {
-                            // Shapeless tensor class - create shapeless TensorType and use tensor indexing
-                            let tensor_type = TensorType::shapeless(cls.clone());
-                            self.infer_tensor_index(&tensor_type, slice, range, errors)
-                        }
-                        _ => {
-                            // Build TensorShape from type arguments
-                            let shape_dims: Vec<Type> = targs.to_vec();
-                            let tensor_shape = TensorShape::from_types(shape_dims);
+                    let is_shapeless = match targs {
+                        [] => true,
+                        [Type::Tuple(Tuple::Unbounded(f))] => f.is_any(),
+                        _ => false,
+                    };
+                    if is_shapeless {
+                        // Shapeless tensor class - create shapeless TensorType and use tensor indexing
+                        let tensor_type = TensorType::shapeless(cls.clone());
+                        self.infer_tensor_index(&tensor_type, slice, range, errors)
+                    } else {
+                        // Build TensorShape from type arguments
+                        let shape_dims: Vec<Type> = targs.to_vec();
+                        let tensor_shape = TensorShape::from_types(shape_dims);
 
-                            // Create TensorType with the class as base_class
-                            let tensor_type = TensorType::new(cls.clone(), tensor_shape);
-                            self.infer_tensor_index(&tensor_type, slice, range, errors)
-                        }
+                        // Create TensorType with the class as base_class
+                        let tensor_type = TensorType::new(cls.clone(), tensor_shape);
+                        self.infer_tensor_index(&tensor_type, slice, range, errors)
                     }
                 }
                 Type::ClassType(ref cls) | Type::SelfType(ref cls)
@@ -2380,11 +2633,10 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                             } else {
                                 let mut builder = errors.error_builder(
                                     slice.range(),
-                                    ErrorKind::BadTypedDictKey,
+                                    typed_dict.key_error_kind(),
                                     format!(
-                                        "TypedDict `{}` does not have key `{}`",
-                                        typed_dict.name(),
-                                        field_name
+                                        "{} does not have key `{field_name}`",
+                                        typed_dict.label()
                                     ),
                                 );
                                 if let Some(suggestion) = best_suggestion(
@@ -2413,10 +2665,10 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                                 self.error(
                                     errors,
                                     slice.range(),
-                                    ErrorKind::BadTypedDictKey,
+                                    typed_dict.key_error_kind(),
                                     format!(
-                                        "Invalid key for TypedDict `{}`, got `{}`",
-                                        typed_dict.name(),
+                                        "Invalid key for {}, got `{}`",
+                                        typed_dict.label(),
                                         self.for_display(ty.clone())
                                     ),
                                 )
@@ -2579,7 +2831,8 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                         )
                         .to_type()
                     }
-                    TensorShape::Unpacked(box (prefix, middle, suffix)) => {
+                    TensorShape::Unpacked(f) => {
+                        let (prefix, middle, suffix) = &**f;
                         new_dims.extend(prefix.iter().cloned());
                         TensorType::new(
                             tensor_type.base_class.clone(),
@@ -2671,9 +2924,9 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
         cls.has_toplevel_qname("torch", "Tensor")
     }
 
-    /// Check if a class is a Dim class (torch_shapes.Dim)
+    /// Check if a class is a Dim class (shape_extensions.Dim)
     fn is_symint_class(&self, cls: &Class) -> bool {
-        cls.has_toplevel_qname("torch_shapes", "Dim")
+        cls.has_toplevel_qname("shape_extensions", "Dim")
     }
 
     /// Parse a single dimension expression (recursive helper)
@@ -2962,6 +3215,35 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                 kind.clone(),
             )),
             Type::ClassDef(cls) => Some(ConditionRedundantReason::Class(cls.name().clone())),
+            Type::ClassType(ct) => {
+                let cls = ct.class_object();
+                // Skip warning for `object` itself and for abstract/protocol types:
+                // a variable typed as `Hashable`, `Iterable`, etc. may hold a concrete
+                // instance that defines `__bool__` or `__len__` at runtime.
+                let metadata = self.get_metadata_for_class(cls);
+                let is_abstract =
+                    cls.is_builtin("object") || metadata.is_protocol() || metadata.extends_abc();
+                // Skip warning for classes coming from stubs. Stub-only classes often have
+                // dynamic runtime behavior (e.g. `datetime`, `asyncio.Future`, `Lock`,
+                // sqlalchemy `Session`) that the stubs don't model, and the idiomatic
+                // `if x:` None-guard pattern is widespread in real-world code.
+                let is_from_stub = cls.module_path().is_interface();
+                // Skip warning for dataclasses. These are commonly used as plain data
+                // containers and `if obj:` is frequently a defensive pattern; the
+                // warning would create excessive noise for little benefit.
+                let is_dataclass = metadata.dataclass_metadata().is_some();
+                if !is_abstract
+                    && !is_from_stub
+                    && !is_dataclass
+                    && self.class_instances_always_truthy(cls)
+                {
+                    Some(ConditionRedundantReason::InstanceAlwaysTruthy(
+                        cls.name().clone(),
+                    ))
+                } else {
+                    None
+                }
+            }
             _ => None,
         }
     }

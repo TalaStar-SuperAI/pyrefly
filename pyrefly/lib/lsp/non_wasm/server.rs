@@ -205,6 +205,7 @@ use pyrefly_build::source_db::SourceDatabase;
 use pyrefly_config::config::ConfigSource;
 use pyrefly_config::error_kind::Severity;
 use pyrefly_python::PYTHON_EXTENSIONS;
+use pyrefly_python::ast::Ast;
 use pyrefly_python::module::TextRangeWithModule;
 use pyrefly_python::module_name::ModuleName;
 use pyrefly_python::module_name::ModuleNameWithKind;
@@ -1798,12 +1799,23 @@ impl Server {
                     let ruff_notebook =
                         params.notebook_document.to_ruff_notebook(&cell_contents)?;
                     let lsp_notebook = LspNotebook::new(ruff_notebook, notebook_document);
-                    let notebook_path = url.to_file_path().map_err(|_| {
-                        anyhow::anyhow!(
-                            "Could not convert uri to filepath: {}, expected a notebook",
-                            url
-                        )
-                    })?;
+                    let notebook_path = url
+                        .to_file_path()
+                        .or_else(|_| {
+                            if url.scheme() == "untitled" || url.scheme() == "inmemory" {
+                                Ok(self
+                                    .unsaved_file_tracker
+                                    .ensure_path_for_open(&url, "jupyter"))
+                            } else {
+                                Err(())
+                            }
+                        })
+                        .map_err(|_| {
+                            anyhow::anyhow!(
+                                "Could not convert uri to filepath: {}, expected a notebook",
+                                url
+                            )
+                        })?;
                     for cell_url in lsp_notebook.code_cell_urls() {
                         self.open_notebook_cells
                             .write()
@@ -4582,6 +4594,10 @@ impl Server {
                 transaction.convert_star_import_code_actions(&handle, range)
             );
             timed_refactor_action!(
+                "convert_dict",
+                transaction.convert_dict_code_actions(&handle, range)
+            );
+            timed_refactor_action!(
                 "pytest_fixture_type_annotation",
                 transaction.pytest_fixture_type_annotation_code_actions(
                     &handle,
@@ -5237,6 +5253,9 @@ impl Server {
         if let Some(bindings) = transaction.get_bindings(handle) {
             let module_info = bindings.module();
             for unused in bindings.unused_parameters() {
+                if Ast::is_intentionally_unused(unused.name.as_str()) {
+                    continue;
+                }
                 let lsp_range = module_info.to_lsp_range(unused.range);
                 items.push(Diagnostic {
                     range: lsp_range,
@@ -5285,6 +5304,9 @@ impl Server {
         if let Some(bindings) = transaction.get_bindings(handle) {
             let module_info = bindings.module();
             for unused in bindings.unused_variables() {
+                if Ast::is_intentionally_unused(unused.name.as_str()) {
+                    continue;
+                }
                 let lsp_range = module_info.to_lsp_range(unused.range);
                 items.push(Diagnostic {
                     range: lsp_range,

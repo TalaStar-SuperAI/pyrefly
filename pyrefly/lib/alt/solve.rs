@@ -24,7 +24,6 @@ use pyrefly_types::type_alias::TypeAliasRef;
 use pyrefly_types::type_info::JoinStyle;
 use pyrefly_types::typed_dict::ExtraItems;
 use pyrefly_types::typed_dict::TypedDict;
-use pyrefly_types::types::Union;
 use pyrefly_util::display::pluralize;
 use pyrefly_util::prelude::SliceExt;
 use pyrefly_util::prelude::VecExt;
@@ -46,12 +45,12 @@ use starlark_map::small_map::Entry;
 use starlark_map::small_map::SmallMap;
 use starlark_map::small_set::SmallSet;
 use vec1::Vec1;
-use vec1::vec1;
 
 use crate::alt::answers::LookupAnswer;
 use crate::alt::answers_solver::AnswersSolver;
 use crate::alt::callable::CallArg;
 use crate::alt::class::class_field::ClassField;
+use crate::alt::class::typed_dict::TypedDictErrorKind;
 use crate::alt::class::variance_inference::VarianceMap;
 use crate::alt::types::abstract_class::AbstractClassMembers;
 use crate::alt::types::class_bases::ClassBases;
@@ -106,6 +105,7 @@ use crate::binding::binding::KeyUndecoratedFunction;
 use crate::binding::binding::Keyed;
 use crate::binding::binding::LastStmt;
 use crate::binding::binding::LinkedKey;
+use crate::binding::binding::MultiTargetReceiver;
 use crate::binding::binding::NoneIfRecursive;
 use crate::binding::binding::PrivateAttributeAccessCheck;
 use crate::binding::binding::RaisedException;
@@ -130,14 +130,16 @@ use crate::error::context::TypeCheckKind;
 use crate::error::style::ErrorStyle;
 use crate::export::deprecation::parse_deprecation;
 use crate::export::special::SpecialExport;
+use crate::solver::solver::CallContext;
 use crate::solver::solver::PinError;
+use crate::solver::solver::QuantifiedHandle;
 use crate::solver::solver::SubsetError;
+use crate::solver::solver::TypeVarSpecializationError;
 use crate::state::loader::FindError;
 use crate::state::loader::FindingOrError;
 use crate::types::annotation::Annotation;
 use crate::types::annotation::Qualifier;
 use crate::types::callable::Callable;
-use crate::types::callable::Function;
 use crate::types::callable::Param;
 use crate::types::callable::ParamList;
 use crate::types::callable::Required;
@@ -239,6 +241,17 @@ impl TypeFormContext {
             _ => false,
         }
     }
+
+    fn can_report_explicit_any(self) -> bool {
+        !matches!(
+            self,
+            TypeFormContext::GenericBase
+                | TypeFormContext::TupleOrCallableParam
+                | TypeFormContext::TypeArgument
+                | TypeFormContext::TypeArgumentCallableReturn
+                | TypeFormContext::TypeArgumentForType
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -264,18 +277,18 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
     ) -> Arc<LegacyTypeParameterLookup> {
         let maybe_parameter = match binding {
             BindingLegacyTypeParam::ParamKeyed(k) => self.get_idx(*k),
-            BindingLegacyTypeParam::ModuleKeyed(k, attr) => {
-                let module = self.get_idx(*k);
-                // Errors in attribute lookup are reported elsewhere, so we provide dummy values
-                // for arguments related to error reporting.
-                self.attr_infer(
-                    &module,
-                    attr,
-                    TextRange::default(),
-                    &self.error_swallower(),
-                    None,
-                )
-                .into()
+            BindingLegacyTypeParam::ModuleKeyed(k, attrs) => {
+                // Errors in attribute lookup are reported elsewhere.
+                attrs.iter().fold(self.get_idx(*k), |acc, attr| {
+                    self.attr_infer(
+                        &acc,
+                        attr,
+                        TextRange::default(),
+                        &self.error_swallower(),
+                        None,
+                    )
+                    .into()
+                })
             }
         };
         // Use the scope_anchor (the KeyLegacyTypeParam's own range, i.e. the first occurrence
@@ -334,6 +347,7 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
             pydantic_config_dict,
             pydantic_before_validator_fields,
             django_field_info,
+            capture_init,
         } = binding;
         let metadata = match &self.get_idx(*k).0 {
             None => ClassMetadata::recursive(),
@@ -346,6 +360,7 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                 pydantic_config_dict,
                 pydantic_before_validator_fields,
                 django_field_info,
+                capture_init.as_deref(),
                 errors,
             ),
         };
@@ -456,7 +471,8 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
     }
 
     pub fn is_subset_eq_with_reason(&self, got: &Type, want: &Type) -> Result<(), SubsetError> {
-        self.solver().is_subset_eq(got, want, self.type_order())
+        self.solver()
+            .is_subset_eq(got, want, self.type_order(), None)
     }
 
     pub fn is_consistent(&self, got: &Type, want: &Type) -> bool {
@@ -469,6 +485,15 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
         self.solver()
             .is_equivalent(got, want, self.type_order())
             .is_ok()
+    }
+
+    pub fn finish_quantified(
+        &self,
+        vs: QuantifiedHandle,
+        infer_with_first_use: bool,
+    ) -> Result<(), Vec1<TypeVarSpecializationError>> {
+        self.solver()
+            .finish_quantified(vs, infer_with_first_use, self.type_order(), None)
     }
 
     pub fn expr_class_keyword(&self, x: &Expr, errors: &ErrorCollector) -> Annotation {
@@ -502,7 +527,9 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
             Expr::Name(_) | Expr::Attribute(_) => Some(self.expr_infer(x, errors)),
             _ => None,
         };
-        if let Some(Type::Type(box Type::SpecialForm(special))) = ty {
+        if let Some(Type::Type(ref f)) = ty
+            && let Type::SpecialForm(special) = &**f
+        {
             let qualifier = special.to_qualifier();
             match qualifier {
                 Some(Qualifier::ClassVar | Qualifier::NotRequired | Qualifier::Required)
@@ -804,10 +831,9 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                 vec![Iterable::FixedLen(elts.clone())]
             }
             Type::Tuple(Tuple::Concrete(elts)) => vec![Iterable::FixedLen(elts.clone())],
-            Type::Tuple(Tuple::Unbounded(box elt)) => vec![Iterable::OfType(elt.clone())],
-            Type::Tuple(Tuple::Unpacked(box (prefix, middle, suffix)))
-                if prefix.is_empty() && suffix.is_empty() =>
-            {
+            Type::Tuple(Tuple::Unbounded(elt)) => vec![Iterable::OfType((**elt).clone())],
+            Type::Tuple(Tuple::Unpacked(f)) if f.0.is_empty() && f.2.is_empty() => {
+                let (_, middle, _) = &**f;
                 if let Type::Quantified(q) = middle
                     && q.is_type_var_tuple()
                 {
@@ -819,7 +845,8 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
             Type::Var(v) if let Some(_guard) = self.recurse(*v) => {
                 self.iterate(&self.solver().force_var(*v), range, errors, orig_context)
             }
-            Type::Union(box Union { members: ts, .. }) => ts
+            Type::Union(f) => f
+                .members
                 .iter()
                 .flat_map(|t| self.iterate(t, range, errors, orig_context))
                 .collect(),
@@ -1077,8 +1104,8 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
         tparams: &mut Vec<(TextRange, Quantified)>,
     ) {
         match ty {
-            Type::Union(box Union { members: ts, .. }) => {
-                for t in ts.iter_mut() {
+            Type::Union(f) => {
+                for t in f.members.iter_mut() {
                     self.tvars_to_tparams_for_type_alias(
                         t,
                         alias_anchor,
@@ -1101,11 +1128,7 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                     );
                 }
             }
-            Type::Callable(box callable)
-            | Type::Function(box Function {
-                signature: callable,
-                metadata: _,
-            }) => {
+            Type::Callable(callable) => {
                 let mut visit = |t: &mut Type| {
                     self.tvars_to_tparams_for_type_alias(
                         t,
@@ -1117,6 +1140,19 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                     )
                 };
                 callable.recurse_mut(&mut visit);
+            }
+            Type::Function(func) => {
+                let mut visit = |t: &mut Type| {
+                    self.tvars_to_tparams_for_type_alias(
+                        t,
+                        alias_anchor,
+                        seen_type_vars,
+                        seen_type_var_tuples,
+                        seen_param_specs,
+                        tparams,
+                    )
+                };
+                func.signature.recurse_mut(&mut visit);
             }
             Type::Concatenate(prefix, pspec) => {
                 for t in prefix {
@@ -1262,6 +1298,7 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
         let ty = if let Some(untyped) = untyped {
             let validated =
                 self.validate_type_form(untyped, range, TypeFormContext::TypeAlias, errors);
+            self.check_explicit_any(&validated, range, errors);
             if validated.is_error() {
                 return TypeAlias::error(name.clone(), style);
             }
@@ -1338,12 +1375,12 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                 return true;
             }
             match ty {
-                Type::Union(box Union { members, .. }) => {
+                Type::Union(f) => {
                     // If any member is free of self-refs, it provides a base case
                     // and all other self-referencing members are guarded.
                     let mut has_self_ref = false;
                     let mut has_base_case = false;
-                    for m in members {
+                    for m in &f.members {
                         if has_unguarded_self_ref(m, is_self_ref) {
                             has_self_ref = true;
                         } else {
@@ -1597,8 +1634,9 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
         visiting: &mut SmallSet<(ModuleName, TypeAliasIndex)>,
     ) {
         match ty {
-            Type::UntypedAlias(box TypeAliasData::Ref(r))
-                if r.module_name == self.module().name() =>
+            Type::UntypedAlias(f)
+                if let TypeAliasData::Ref(r) = &**f
+                    && r.module_name == self.module().name() =>
             {
                 let key = (r.module_name, r.index);
                 if visiting.contains(&key) {
@@ -2031,7 +2069,7 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
         };
         type_info.visit_mut(&mut |ty| {
             self.pin_all_placeholder_types(ty, true, range, errors);
-            self.expand_vars_mut(ty);
+            self.expand_mut(ty);
         });
         Arc::new(type_info)
     }
@@ -2115,9 +2153,9 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
         }
     }
 
-    pub fn expand_vars_mut(&self, ty: &mut Type) {
+    pub fn expand_mut(&self, ty: &mut Type) {
         // Replace any solved recursive variables with their answers.
-        self.solver().expand_vars_mut(ty);
+        self.solver().expand_mut(ty);
     }
 
     fn check_del_typed_dict_field(
@@ -2160,12 +2198,8 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                 self.error(
                     errors,
                     range,
-                    ErrorKind::BadTypedDictKey,
-                    format!(
-                        "TypedDict `{}` does not have key `{}`",
-                        typed_dict.name(),
-                        field_name
-                    ),
+                    typed_dict.key_error_kind(),
+                    format!("{} does not have key `{field_name}`", typed_dict.label()),
                 );
                 return;
             };
@@ -2252,7 +2286,8 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
             BindingExpect::CheckRaisedException(RaisedException::WithoutCause(exc)) => {
                 self.check_is_exception(exc, exc.range(), false, errors);
             }
-            BindingExpect::CheckRaisedException(RaisedException::WithCause(box (exc, cause))) => {
+            BindingExpect::CheckRaisedException(RaisedException::WithCause(f)) => {
+                let (exc, cause) = &**f;
                 self.check_is_exception(exc, exc.range(), false, errors);
                 self.check_is_exception(cause, cause.range(), true, errors);
             }
@@ -2348,7 +2383,9 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                 fn is_plain_type<Ans: LookupAnswer>(me: &AnswersSolver<Ans>, t: Type) -> bool {
                     match t {
                         Type::ClassDef(_) => true,
-                        Type::Type(box Type::ClassType(cls)) => cls.targs().is_empty(),
+                        Type::Type(ref f) if let Type::ClassType(cls) = &**f => {
+                            cls.targs().is_empty()
+                        }
                         // `None` is `NoneType` at runtime, which is a plain type that
                         // doesn't support `__or__` with string literals.
                         Type::None => true,
@@ -2388,16 +2425,14 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                 let is_exempt = if let Expr::Call(call) = expr.as_ref() {
                     let swallower = self.error_swallower();
                     let result_ty = self.expr_infer(expr, &swallower);
-                    matches!(
+                    (matches!(
                         &result_ty,
-                        Type::TypeVar(_)
-                            | Type::ParamSpec(_)
-                            | Type::TypeVarTuple(_)
-                            | Type::Type(box Type::ClassType(_))
-                    ) || {
-                        let callable_ty = self.expr_infer(&call.func, &swallower);
-                        matches!(&callable_ty, Type::ClassDef(_))
-                    }
+                        Type::TypeVar(_) | Type::ParamSpec(_) | Type::TypeVarTuple(_)
+                    ) || matches!(&result_ty, Type::Type(f) if matches!(&**f, Type::ClassType(_))))
+                        || {
+                            let callable_ty = self.expr_infer(&call.func, &swallower);
+                            matches!(&callable_ty, Type::ClassDef(_))
+                        }
                 } else {
                     false
                 };
@@ -2893,7 +2928,7 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                         match self.get_idx(*obj_binding).ty() {
                             Type::Any(style) => style.propagate(),
                             Type::ClassType(obj_cls) => make_super_instance(obj_cls, &|| SuperObj::Instance(obj_cls.clone())),
-                            Type::Type(box Type::ClassType(obj_cls)) => {
+                            Type::Type(f) if let Type::ClassType(obj_cls) = &**f => {
                                 make_super_instance(obj_cls, &|| SuperObj::Class(obj_cls.clone()))
                             }
                             Type::ClassDef(obj_cls) => {
@@ -2903,7 +2938,7 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                             Type::SelfType(obj_cls) => {
                                 make_super_instance(obj_cls, &|| SuperObj::Instance(obj_cls.clone()))
                             }
-                            Type::Type(box Type::SelfType(obj_cls)) => {
+                            Type::Type(f) if let Type::SelfType(obj_cls) = &**f => {
                                 make_super_instance(obj_cls, &|| SuperObj::Class(obj_cls.clone()))
                             }
                             t => {
@@ -2986,8 +3021,8 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
             // Per PEP 696: when default is a TypeVar, "T1's bound must be a subtype of T2's bound"
             Restriction::Bound(bound_ty) => {
                 let default_for_check = match default {
-                    Type::TypeVar(tv) => tv.bound_type(self.stdlib, self.heap),
-                    Type::Quantified(q) if q.is_type_var() => q.bound_type(self.stdlib, self.heap),
+                    Type::TypeVar(tv) => tv.upper_bound(self.stdlib, self.heap),
+                    Type::Quantified(q) if q.is_type_var() => q.upper_bound(self.stdlib, self.heap),
                     _ => default.clone(),
                 };
                 if !self.is_subset_eq(&default_for_check, bound_ty) {
@@ -3139,7 +3174,7 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                 }
                 None => narrowed.ty().clone(),
             };
-            self.expand_vars_mut(&mut remaining_ty);
+            self.expand_mut(&mut remaining_ty);
             if remaining_ty.is_never() {
                 return self.heap.mk_never();
             }
@@ -3499,7 +3534,7 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
             .as_ref()
             .and_then(|ann| ann.ty(self.heap, self.stdlib));
         if x.is_unreachable {
-            if let Some(box expr) = &x.expr {
+            if let Some(expr) = &x.expr {
                 self.expr_infer(expr, errors);
             }
             self.error(
@@ -3509,7 +3544,7 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                 "This `return` statement is unreachable".to_owned(),
             )
         } else if x.is_async && x.is_generator {
-            if let Some(box expr) = &x.expr {
+            if let Some(expr) = &x.expr {
                 self.expr_infer(expr, errors);
                 self.error(
                     errors,
@@ -3532,7 +3567,7 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                 TypeCheckContext::of_kind(TypeCheckKind::ExplicitFunctionReturn)
                     .with_annotation(annot_range, "declared return type".to_owned())
             };
-            if let Some(box expr) = &x.expr {
+            if let Some(expr) = &x.expr {
                 self.expr(expr, hint.as_ref().map(|t| (t, tcc)), errors)
             } else if let Some(hint) = hint {
                 let none = self.heap.mk_none();
@@ -3545,7 +3580,7 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
             let hint = Some(self.heap.mk_class_type(self.stdlib.bool().clone()));
             let tcc: &dyn Fn() -> TypeCheckContext =
                 &|| TypeCheckContext::of_kind(TypeCheckKind::TypeGuardReturn);
-            if let Some(box expr) = &x.expr {
+            if let Some(expr) = &x.expr {
                 self.expr(expr, hint.as_ref().map(|t| (t, tcc)), errors)
             } else if let Some(hint) = hint {
                 let none = self.heap.mk_none();
@@ -3560,7 +3595,7 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                 TypeCheckContext::of_kind(TypeCheckKind::ExplicitFunctionReturn)
                     .with_annotation(annot_range, "declared return type".to_owned())
             };
-            if let Some(box expr) = &x.expr {
+            if let Some(expr) = &x.expr {
                 self.expr(expr, hint.as_ref().map(|t| (t, tcc)), errors)
             } else if let Some(hint) = hint {
                 let none = self.heap.mk_none();
@@ -3718,7 +3753,8 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
             Type::Tuple(Tuple::Unbounded(t)) => {
                 vec![check(*t, range)]
             }
-            Type::Union(box Union { members, .. }) => members
+            Type::Union(f) => f
+                .members
                 .into_iter()
                 .flat_map(|t| self.decompose_except_types(t, range, check))
                 .collect(),
@@ -3802,6 +3838,7 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
         to_unpack: Idx<Key>,
         range: TextRange,
         pos: &UnpackedPosition,
+        receiver: Option<&MultiTargetReceiver>,
         errors: &ErrorCollector,
     ) -> Type {
         let iterables = self.iterate(self.get_idx(to_unpack).ty(), range, errors, None);
@@ -3875,6 +3912,9 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                 });
             }
         }
+        if let Some(receiver) = receiver {
+            return self.check_against_receiver(got, receiver, range, errors);
+        }
         got
     }
 
@@ -3919,6 +3959,7 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
         ann: Option<Idx<KeyAnnotation>>,
         idx: Idx<Key>,
         range: TextRange,
+        receiver: Option<&MultiTargetReceiver>,
         errors: &ErrorCollector,
     ) -> Type {
         let type_info = self.get_idx(idx);
@@ -3941,7 +3982,27 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                 return annot_ty;
             }
         }
+        if let Some(receiver) = receiver {
+            return self.check_against_receiver(ty.clone(), receiver, range, errors);
+        }
         ty.clone()
+    }
+
+    /// Receiver-constrained class rebind check shared by `MultiTargetAssign`
+    /// and `UnpackedValue`. Mirrors the single-target path in
+    /// `name_assign_infer`: incompatible writes report a standard
+    /// AnnotatedName diagnostic and the visible type stays the receiver's.
+    fn check_against_receiver(
+        &self,
+        got: Type,
+        receiver: &MultiTargetReceiver,
+        range: TextRange,
+        errors: &ErrorCollector,
+    ) -> Type {
+        let receiver_ty = self.get_idx(receiver.idx).arc_clone_ty();
+        let tcc: &dyn Fn() -> TypeCheckContext =
+            &|| TypeCheckContext::of_kind(TypeCheckKind::AnnotatedName(receiver.name.clone()));
+        self.check_and_return_type(got, &receiver_ty, range, errors, tcc)
     }
 
     /// Handle `Binding::ClassBodyUnknownName` - resolve unknown name in class body.
@@ -4436,11 +4497,21 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
         errors: &ErrorCollector,
     ) -> TypeInfo {
         // If we can't assign to this subscript, then we don't narrow the type
-        let assigned_ty = self.check_assign_to_subscript(subscript, value, errors);
+        let (assigned_ty, base_ty) = self.check_assign_to_subscript(subscript, value, errors);
         let narrowed = if assigned_ty.is_any() {
             None
         } else {
-            Some(assigned_ty)
+            let mut all_arms_symmetric = true;
+            self.map_over_union(&base_ty, |arm| {
+                if all_arms_symmetric && !self.subscript_assign_arm_allows_narrowing(arm) {
+                    all_arms_symmetric = false;
+                }
+            });
+            if all_arms_symmetric {
+                Some(assigned_ty)
+            } else {
+                None
+            }
         };
         if let Some((identifier, unresolved_chain)) =
             identifier_and_chain_for_expr(&Expr::Subscript(subscript.clone()))
@@ -4477,6 +4548,18 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
         }
     }
 
+    /// Whether post-assignment narrowing of `arm[k]` to the assigned value is
+    /// sound for this union arm. Defers to the per-class cached
+    /// `KeyClassSubscriptSymmetry` answer for `ClassType` arms; preserves
+    /// today's always-narrow behavior for everything else (TypedDicts,
+    /// tuples, etc.).
+    fn subscript_assign_arm_allows_narrowing(&self, arm: &Type) -> bool {
+        match arm {
+            Type::ClassType(cls) => *self.get_subscript_symmetry_for_class(cls.class_object()),
+            _ => true,
+        }
+    }
+
     /// Handle `Binding::PossibleLegacyTParam` in binding_to_type_info.
     /// The `#[inline(never)]` annotation is intentional to reduce stack frame size.
     #[inline(never)]
@@ -4505,15 +4588,16 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
             LegacyTypeParameterLookup::NotParameter(ty) => ty.clone(),
         };
         match self.bindings().get(key) {
-            BindingLegacyTypeParam::ModuleKeyed(idx, attr) => {
-                // `idx` points to a module whose `attr` attribute may be a legacy type
+            BindingLegacyTypeParam::ModuleKeyed(idx, attrs) => {
+                // `idx` points to a module whose attr chain may end in a legacy type
                 // variable that needs to be replaced with a QuantifiedValue. Since the
-                // ModuleKeyed binding is for the module itself, we use the mechanism for
-                // attribute ("facet") type narrowing to change the type that will be
-                // produced when `attr` is accessed.
+                // binding is for the module itself, we use the mechanism for attribute
+                // ("facet") type narrowing to change the type produced when the final
+                // attr is accessed.
                 let module = (*self.get_idx(*idx)).clone();
                 if matches!(ty, Type::QuantifiedValue(_)) {
-                    module.with_narrow(&vec1![FacetKind::Attribute((**attr).clone())], ty)
+                    let facets = attrs.mapped_ref(|a| FacetKind::Attribute(a.clone()));
+                    module.with_narrow(&facets, ty)
                 } else {
                     module
                 }
@@ -4621,7 +4705,7 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                 let mut value_ty = self.expr_infer(&item.value, &swallower);
                 // Swallow errors when pinning inner placeholder types.
                 self.pin_all_placeholder_types(&mut value_ty, true, item.value.range(), &swallower);
-                self.expand_vars_mut(&mut value_ty);
+                self.expand_mut(&mut value_ty);
                 info.record_key_completion(&chain, Some(value_ty.clone()));
                 self.populate_dict_literal_facets(info, prefix, &item.value);
             }
@@ -4635,6 +4719,7 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
         field_name: Option<&Name>,
         field_ty: &Type,
         read_only: bool,
+        is_anonymous: bool,
         value: &ExprOrBinding,
         key_range: TextRange,
         assign_range: TextRange,
@@ -4653,8 +4738,12 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                 format!("{key} in TypedDict `{typed_dict}` is read-only"),
             )
         } else {
-            let context =
-                &|| TypeCheckContext::of_kind(TypeCheckKind::TypedDictKey(field_name.cloned()));
+            let context = &|| {
+                TypeCheckContext::of_kind(TypeCheckKind::TypedDictKey(
+                    field_name.cloned(),
+                    is_anonymous,
+                ))
+            };
             match value {
                 ExprOrBinding::Expr(e) => self.expr(e, Some((field_ty, context)), errors),
                 ExprOrBinding::Binding(b) => {
@@ -4684,12 +4773,8 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                 return self.error(
                     errors,
                     key_range,
-                    ErrorKind::BadTypedDictKey,
-                    format!(
-                        "TypedDict `{}` does not have key `{}`",
-                        typed_dict.name(),
-                        field_name
-                    ),
+                    typed_dict.key_error_kind(),
+                    format!("{} does not have key `{field_name}`", typed_dict.label()),
                 );
             };
         self.check_assign_to_typed_dict_field(
@@ -4697,6 +4782,7 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
             Some(field_name),
             &field_ty,
             read_only,
+            typed_dict.is_anonymous(),
             value,
             key_range,
             assign_range,
@@ -4709,10 +4795,10 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
         subscript: &ExprSubscript,
         value: &ExprOrBinding,
         errors: &ErrorCollector,
-    ) -> Type {
+    ) -> (Type, Type) {
         let base = self.expr_infer(&subscript.value, errors);
         let slice_ty = self.expr_infer(&subscript.slice, errors);
-        self.distribute_over_union(&base, |base| {
+        let assigned_ty = self.distribute_over_union(&base, |base| {
             self.distribute_over_union(&slice_ty, |key| {
                 match (base, key) {
                     (Type::TypedDict(typed_dict), Type::Literal(lit))
@@ -4740,6 +4826,7 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                             None,
                             &field_ty,
                             false,
+                            typed_dict.is_anonymous(),
                             value,
                             subscript.slice.range(),
                             subscript.range(),
@@ -4782,7 +4869,8 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                     }
                 }
             })
-        })
+        });
+        (assigned_ty, base)
     }
 
     fn wrap_callable_legacy_typevars(&self, ty: Type) -> Type {
@@ -4924,8 +5012,8 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                 self.check_type_form(&self.get_type_alias(ta).as_type(), allow_none)
             }
             Type::None if allow_none => true,
-            Type::Union(box Union { members, .. }) => {
-                for member in members {
+            Type::Union(f) => {
+                for member in &f.members {
                     // `None` can be part of an implicit type alias if it's
                     // part of a union. In other words, we treat
                     // `x = T | None` as a type alias, but not `x = None`
@@ -4956,7 +5044,7 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
     ) {
         // Expand the type, in case unexpanded `Vars` are hiding further `Var`s that
         // need to be pinned.
-        self.solver().expand_vars_mut(ty);
+        self.solver().expand_mut(ty);
         let vars = ty.collect_all_vars();
         // Pin all relevant vars and collect ranges of PartialContained vars
         for var in vars {
@@ -5021,9 +5109,14 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
             Binding::StmtExpr(e, special_export) => {
                 self.binding_to_type_stmt_expr(e, *special_export, errors)
             }
-            Binding::MultiTargetAssign(ann, idx, range) => {
-                self.binding_to_type_multi_target_assign(*ann, *idx, *range, errors)
-            }
+            Binding::MultiTargetAssign(ann, idx, range, receiver) => self
+                .binding_to_type_multi_target_assign(
+                    *ann,
+                    *idx,
+                    *range,
+                    receiver.as_deref(),
+                    errors,
+                ),
             Binding::PatternMatchMapping(mapping_key, binding_key) => {
                 // TODO: check that value is a mapping
                 // TODO: check against duplicate keys (optional)
@@ -5125,9 +5218,15 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
             Binding::ContextValue(ann, e, range, kind) => {
                 self.binding_to_type_context_value(*ann, *e, *range, *kind, errors)
             }
-            Binding::UnpackedValue(ann, to_unpack, range, pos) => {
-                self.binding_to_type_unpacked_value(*ann, *to_unpack, *range, pos, errors)
-            }
+            Binding::UnpackedValue(ann, to_unpack, range, pos, receiver) => self
+                .binding_to_type_unpacked_value(
+                    *ann,
+                    *to_unpack,
+                    *range,
+                    pos,
+                    receiver.as_deref(),
+                    errors,
+                ),
             &Binding::Function(idx, mut pred, class_meta) => {
                 let def = self.get_decorated_function(idx);
                 self.solve_function_binding(def, &mut pred, class_meta.as_ref(), errors)
@@ -5234,7 +5333,7 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
     pub fn solve_decorator(&self, x: &BindingDecorator, errors: &ErrorCollector) -> Arc<Decorator> {
         let mut ty = self.expr_infer(&x.expr, errors);
         self.pin_all_placeholder_types(&mut ty, true, x.expr.range(), errors);
-        self.expand_vars_mut(&mut ty);
+        self.expand_mut(&mut ty);
         let deprecation = parse_deprecation(&x.expr);
         Arc::new(Decorator { ty, deprecation })
     }
@@ -5265,6 +5364,8 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
             &x.legacy_tparams,
             x.module_style,
             x.outer_funcs.clone(),
+            x.shape_dsl_def.clone(),
+            x.uses_shape_dsl_ir_name,
             errors,
         )
     }
@@ -5528,9 +5629,9 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
             ty = self.promote_forall(*forall, range, errors);
         };
         match self.canonicalize_all_class_types(ty, range, errors) {
-            Type::Union(box Union { members: xs, .. }) if !xs.is_empty() => {
+            Type::Union(f) if !f.members.is_empty() => {
                 let mut ts = Vec::new();
-                for x in xs {
+                for x in f.members {
                     let t = self.untype_opt(x, range, errors)?;
                     ts.push(t);
                 }
@@ -5550,7 +5651,7 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                 // Subscripted Dim[X] is already converted to Type::Dim in parse_symint_type,
                 // so only the bare case (promoted to ClassType with default targs) reaches here.
                 if let Type::ClassType(cls) = t.as_ref()
-                    && cls.has_qname("torch_shapes", "Dim")
+                    && cls.has_qname("shape_extensions", "Dim")
                 {
                     return Some(self.heap.mk_dim(cls.targs().as_slice()[0].clone()));
                 }
@@ -5583,29 +5684,40 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
             Type::None => Some(self.heap.mk_none()), // Both a value and a type
             Type::Ellipsis => Some(self.heap.mk_ellipsis()), // A bit weird because of tuples, so just promote it
             Type::Any(style) => Some(style.propagate()),
-            Type::TypeAlias(box TypeAliasData::Value(ta)) => {
+            Type::TypeAlias(ta) if matches!(&*ta, TypeAliasData::Value(_)) => {
+                let TypeAliasData::Value(ta) = *ta else {
+                    unreachable!("guarded by matches! above")
+                };
                 let mut aliased_type = self.untype_opt(ta.as_type(), range, errors)?;
-                if let Type::Union(box Union { display_name, .. }) = &mut aliased_type {
-                    *display_name = Some((self.module().name(), (*ta.name).clone()));
+                if let Type::Union(f) = &mut aliased_type {
+                    f.display_name = Some((self.module().name(), (*ta.name).clone()));
                 }
                 Some(aliased_type)
             }
             // `as_type_alias` untypes a type alias in order to validate that it is a legal type.
             // If we hit a recursive reference to the alias while untyping it, delay the untyping
             // to avoid a cycle.
-            Type::TypeAlias(ta @ box TypeAliasData::Ref(_)) => Some(Type::UntypedAlias(ta)),
-            t @ Type::Unpack(
-                box Type::Tuple(_)
-                | box Type::TypeVarTuple(_)
-                | box Type::Quantified(_)
-                | box Type::UntypedAlias(_),
-            ) => Some(t),
-            Type::Unpack(box Type::Var(v)) if let Some(_guard) = self.recurse(v) => self
-                .untype_opt(
-                    self.heap.mk_unpack(self.solver().force_var(v)),
+            Type::TypeAlias(ta) if matches!(&*ta, TypeAliasData::Ref(_)) => {
+                Some(Type::UntypedAlias(ta))
+            }
+            t @ Type::Unpack(_)
+                if matches!(
+                    &t,
+                    Type::Unpack(inner) if matches!(&**inner, Type::Tuple(_) | Type::TypeVarTuple(_) | Type::Quantified(_) | Type::UntypedAlias(_))
+                ) =>
+            {
+                Some(t)
+            }
+            Type::Unpack(ref inner)
+                if let Type::Var(v) = &**inner
+                    && let Some(_guard) = self.recurse(*v) =>
+            {
+                self.untype_opt(
+                    self.heap.mk_unpack(self.solver().force_var(*v)),
                     range,
                     errors,
-                ),
+                )
+            }
             Type::QuantifiedValue(q) => Some(q.to_type(self.heap)),
             Type::ArgsValue(q) => Some(self.heap.mk_args(*q)),
             Type::KwargsValue(q) => Some(self.heap.mk_kwargs(*q)),
@@ -5655,9 +5767,9 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
             Type::TypedDict(_) | Type::PartialTypedDict(_) => {
                 self.heap.mk_class_def(self.stdlib.dict_object().clone())
             }
-            Type::Union(box Union { members: xs, .. }) if !xs.is_empty() => {
+            Type::Union(f) if !f.members.is_empty() => {
                 let mut ts = Vec::new();
-                for x in xs {
+                for x in f.members {
                     let t = self.type_of(x);
                     ts.push(t);
                 }
@@ -5684,7 +5796,7 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
         errors: &ErrorCollector,
     ) -> Type {
         if type_form_context != TypeFormContext::ParameterKwargsAnnotation
-            && matches!(ty, Type::Unpack(box Type::TypedDict(_)))
+            && matches!(ty, Type::Unpack(ref inner) if matches!(&**inner, Type::TypedDict(_)))
         {
             return self.error(
                 errors,
@@ -5870,6 +5982,18 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
         ty
     }
 
+    fn check_explicit_any(&self, ty: &Type, range: TextRange, errors: &ErrorCollector) {
+        if ty.any(|ty| matches!(ty, Type::Any(AnyStyle::Explicit))) {
+            errors
+                .error_builder(
+                    range,
+                    ErrorKind::ExplicitAny,
+                    "Explicit `Any` is not allowed".to_owned(),
+                )
+                .emit();
+        }
+    }
+
     /// Type check a delete expression, including ensuring that the target of the
     /// delete is legal.
     fn check_del_statement(&self, delete_target: &Expr, errors: &ErrorCollector) -> Type {
@@ -6024,6 +6148,45 @@ impl<'a, Ans: LookupAnswer> AnswersSolver<'a, Ans> {
                 self.untype(inferred_ty, x.range(), errors)
             }
         };
-        self.validate_type_form(result, x.range(), type_form_context, errors)
+        let result = self.validate_type_form(result, x.range(), type_form_context, errors);
+        if type_form_context.can_report_explicit_any() {
+            self.check_explicit_any(&result, x.range(), errors);
+        }
+        result
+    }
+
+    /// Try to evaluate a string literal as a forward-reference type form
+    /// by resolving the name through the module's exports (PEP 747).
+    /// Returns `Some(TypeForm[T])` for valid type names, `None` otherwise.
+    pub fn try_string_literal_as_typeform(
+        &self,
+        x: &Expr,
+        hint: &Type,
+        range: TextRange,
+        errors: &ErrorCollector,
+        tcc: &dyn Fn() -> TypeCheckContext,
+        call_context: &CallContext,
+    ) -> Option<Type> {
+        let lit = x.as_string_literal_expr()?;
+        let value: &str = &lit.as_single_part_string()?.value;
+        // Only handle simple identifiers for now.
+        if value.is_empty() || !value.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return None;
+        }
+        let name = Name::new(value);
+        let module = self.module().name();
+        let (resolve_module, resolve_path) = if self.exports.export_exists(module, &name) {
+            (module, Some(self.module().path()))
+        } else if self.exports.export_exists(ModuleName::builtins(), &name) {
+            (ModuleName::builtins(), None)
+        } else {
+            return None;
+        };
+        let export_ty = self.get_from_export(resolve_module, resolve_path, &KeyExport(name));
+        let silent = ErrorCollector::new(errors.module().dupe(), ErrorStyle::Never);
+        let ty = self.untype_opt((*export_ty).clone(), x.range(), &silent)?;
+        let typeform_ty = self.heap.mk_typeform(ty);
+        self.check_type_with_call_context(&typeform_ty, hint, range, errors, tcc, call_context);
+        Some(typeform_ty)
     }
 }

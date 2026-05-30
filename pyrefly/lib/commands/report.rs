@@ -25,6 +25,7 @@ use pyrefly_python::nesting_context::NestingContext;
 use pyrefly_python::short_identifier::ShortIdentifier;
 use pyrefly_types::callable::PropertyRole;
 use pyrefly_types::class::ClassDefIndex;
+use pyrefly_types::class::ClassType;
 use pyrefly_types::types::Type;
 use pyrefly_util::forgetter::Forgetter;
 use pyrefly_util::includes::Includes;
@@ -607,11 +608,12 @@ impl ReportArgs {
         module.as_str().split('.').all(Self::is_public_name)
     }
 
-    /// True if `fqn` or a class-level prefix is public, and every segment below the module is
-    /// itself a public name (no private nested leaks).
+    /// True if `fqn` is in `public_fqns` directly, or a class-level prefix is and every segment
+    /// below the module is itself a public name (no private nested leaks).
     fn is_public_fqn(fqn: &str, module_prefix: &str, public_fqns: &HashSet<String>) -> bool {
         if let Some(relative) = fqn.strip_prefix(module_prefix)
             && !relative.split('.').all(Self::is_public_name)
+            && !public_fqns.contains(fqn)
         {
             return false;
         }
@@ -625,8 +627,26 @@ impl ReportArgs {
     }
 
     /// Module-level dunders that typestats always excludes from the report.
-    const EXCLUDED_MODULE_DUNDERS: &'static [&'static str] =
-        &["__all__", "__dir__", "__doc__", "__getattr__"];
+    const EXCLUDED_MODULE_DUNDERS: &'static [&'static str] = &[
+        // User-level module hooks.
+        "__all__",
+        "__dir__",
+        "__doc__",
+        "__getattr__",
+        // CPython-injected globals.
+        // Keep in sync with `IMPLICIT_GLOBALS` in `crates/pyrefly_types/src/globals.rs`.
+        "__annotations__",
+        "__builtins__",
+        "__cached__",
+        "__debug__",
+        "__dict__",
+        "__file__",
+        "__loader__",
+        "__name__",
+        "__package__",
+        "__path__",
+        "__spec__",
+    ];
 
     /// Walk re-exports to the defining module's FQN, `None` on cycle/miss.
     fn trace_export_origin(
@@ -796,14 +816,24 @@ impl ReportArgs {
         bindings: &Bindings,
         answers: &Answers,
         exports: &SmallMap<Name, ExportLocation>,
+        dunder_all: &SmallSet<Name>,
         functions: &[Function],
         classes: &[ReportClass],
     ) -> Vec<Variable> {
+        fn untyped_if_call(expr: &Expr) -> SlotCounts {
+            if let Expr::Call(_) = expr {
+                SlotCounts::untyped()
+            } else {
+                SlotCounts::default()
+            }
+        }
+
         let module_prefix = if module.name() != ModuleName::unknown() {
             format!("{}.", module.name())
         } else {
             String::new()
         };
+        let deleted = bindings.module_deletes();
         // Collect names already reported as functions or classes so we can skip them.
         let reported_names: SmallSet<&str> = functions
             .iter()
@@ -814,9 +844,11 @@ impl ReportArgs {
         let mut variables = Vec::new();
         for idx in bindings.keys::<KeyExport>() {
             let KeyExport(name) = bindings.idx_to_key(idx);
-            // Skip non-public module-level names and excluded dunders.
+            // Skip non-public module-level names (unless listed in `__all__`), excluded dunders, and `del`eted names.
             let name_str = name.as_str();
-            if !Self::is_public_name(name_str) || Self::EXCLUDED_MODULE_DUNDERS.contains(&name_str)
+            if (!Self::is_public_name(name_str) && !dunder_all.contains(name))
+                || Self::EXCLUDED_MODULE_DUNDERS.contains(&name_str)
+                || deleted.contains(name)
             {
                 continue;
             }
@@ -888,17 +920,30 @@ impl ReportArgs {
                         // IMPLICIT: non-call assignments have 0 slots;
                         // call assignments are untyped (1 slot)
                         Binding::NameAssign(na) => {
-                            let slots = if matches!(na.expr.as_ref(), Expr::Call(_)) {
-                                SlotCounts::untyped()
-                            } else {
-                                SlotCounts::default()
-                            };
                             variables.push(Variable {
                                 name: qualified_name,
                                 annotation: None,
-                                slots,
+                                slots: untyped_if_call(na.expr.as_ref()),
                                 location,
                             });
+                        }
+                        Binding::MultiTargetAssign(_, rhs_idx, _, _) => {
+                            match bindings.get(*rhs_idx) {
+                                Binding::Function(..) | Binding::ClassDef(..) => {}
+                                Binding::Expr(_, expr) => {
+                                    variables.push(Variable {
+                                        name: qualified_name,
+                                        annotation: None,
+                                        slots: untyped_if_call(expr.as_ref()),
+                                        location,
+                                    });
+                                }
+                                _ => {
+                                    unreachable!(
+                                        "MultiTargetAssign RHS should be Expr, Function, or ClassDef"
+                                    );
+                                }
+                            }
                         }
                         _ => {
                             variables.push(Variable {
@@ -999,8 +1044,9 @@ impl ReportArgs {
                         }
                         continue;
                     }
-                    // Non-schema fields only count when initialized in a recognized method.
-                    if !initialized_in_recognized_method {
+                    // Non-schema fields only count when initialized in a recognized method,
+                    // or declared in a stub.
+                    if !initialized_in_recognized_method && !module.path().is_interface() {
                         continue;
                     }
                     Some(*annotation)
@@ -1075,6 +1121,7 @@ impl ReportArgs {
         bindings: &Bindings,
         answers: &Answers,
         exports: &SmallMap<Name, ExportLocation>,
+        dunder_all: &SmallSet<Name>,
         tco_classes: &SmallSet<Idx<KeyClass>>,
     ) -> Vec<Function> {
         let mut functions = Vec::new();
@@ -1083,6 +1130,7 @@ impl ReportArgs {
         } else {
             String::new()
         };
+        let deleted = bindings.module_deletes();
 
         for idx in bindings.keys::<Key>() {
             if let Key::Definition(id) = bindings.idx_to_key(idx)
@@ -1139,13 +1187,12 @@ impl ReportArgs {
                         }
                     }
                 } else {
-                    // Skip functions not present in the module's exports
-                    // (e.g. functions nested inside other functions).
-                    if !exports.contains_key(&fun.def.name.id) {
-                        continue;
-                    }
-                    // Skip non-public module-level functions.
-                    if !Self::is_public_name(fun.def.name.as_str()) {
+                    // Keep only public, exported, non-deleted module-level functions.
+                    if !exports.contains_key(&fun.def.name.id)
+                        || (!Self::is_public_name(fun.def.name.as_str())
+                            && !dunder_all.contains(&fun.def.name.id))
+                        || deleted.contains(&fun.def.name.id)
+                    {
                         continue;
                     }
                     format!("{}{}", module_prefix, fun.def.name)
@@ -1485,6 +1532,13 @@ impl ReportArgs {
         })
     }
 
+    fn collect_dunder_all(transaction: &Transaction, handle: &Handle) -> SmallSet<Name> {
+        transaction
+            .get_exports_data(handle)
+            .get_explicit_dunder_all_names_iter()
+            .map_or_else(SmallSet::new, |it| it.cloned().collect())
+    }
+
     /// Collect all class keys that have the `@type_check_only` decorator.
     fn collect_type_check_only_classes(bindings: &Bindings) -> SmallSet<Idx<KeyClass>> {
         let mut tco_classes = SmallSet::new();
@@ -1559,6 +1613,7 @@ impl ReportArgs {
         } else {
             String::new()
         };
+        let deleted = bindings.module_deletes();
         for class_idx in bindings.keys::<KeyClass>() {
             // Skip @type_check_only classes.
             if tco_classes.contains(&class_idx) {
@@ -1569,8 +1624,14 @@ impl ReportArgs {
                 BindingClass::ClassDef(cls) => cls,
                 BindingClass::FunctionalClassDef(..) => continue,
             };
+            let parent = &cls_binding.parent;
+            let name = &cls_binding.def.name;
             // Skip classes nested inside functions, since they are not public symbols.
-            if Self::has_function_ancestor(&cls_binding.parent) {
+            if Self::has_function_ancestor(parent) {
+                continue;
+            }
+            // Skip top-level classes `del`eted at module scope.
+            if parent.is_toplevel() && deleted.contains(&name.id) {
                 continue;
             }
             let class_type = match answers.get_idx(class_idx) {
@@ -1582,7 +1643,7 @@ impl ReportArgs {
             };
             let class_name = format!(
                 "{module_prefix}{}",
-                Self::class_qualified_name(module, &cls_binding.parent, &cls_binding.def.name)
+                Self::class_qualified_name(module, parent, name)
             );
             let mro = answers
                 .get_idx(bindings.key_to_idx(&KeyClassMro(ClassDefIndex(class_type.index().0))))
@@ -1690,6 +1751,60 @@ impl ReportArgs {
             .collect()
     }
 
+    /// `module.Cls.member` names for each public class, including MRO-inherited ones.
+    fn collect_class_members(
+        module: &Module,
+        bindings: &Bindings,
+        answers: &Answers,
+        transaction: &Transaction,
+        handle: &Handle,
+        tco_classes: &SmallSet<Idx<KeyClass>>,
+    ) -> SmallSet<String> {
+        let fqname_prefix = if module.name() != ModuleName::unknown() {
+            format!("{}.", module.name())
+        } else {
+            String::new()
+        };
+
+        let mut members = SmallSet::new();
+        for idx in bindings.keys::<KeyClass>() {
+            if tco_classes.contains(&idx) {
+                continue;
+            }
+            let BindingClass::ClassDef(binding) = bindings.get(idx) else {
+                continue;
+            };
+            if Self::has_function_ancestor(&binding.parent) {
+                continue;
+            }
+            let Some(cls) = answers.get_idx(idx).and_then(|r| r.0.clone()) else {
+                continue;
+            };
+
+            let qname = Self::class_qualified_name(module, &binding.parent, &binding.def.name);
+            let fqname = format!("{fqname_prefix}{qname}");
+
+            let mro = answers
+                .get_idx(bindings.key_to_idx(&KeyClassMro(cls.index())))
+                .unwrap_or_else(|| Arc::new(ClassMro::Cyclic));
+            let mro: &[_] = match mro.as_ref() {
+                ClassMro::Resolved(a) => a,
+                ClassMro::Cyclic => &[],
+            };
+            for obj in std::iter::once(&cls).chain(mro.iter().map(ClassType::class_object)) {
+                if obj.module_name().as_str() == "builtins" {
+                    continue;
+                }
+                if let Some(fields) = transaction.get_class_fields(handle, obj) {
+                    for name in fields.names() {
+                        members.insert(format!("{fqname}.{name}"));
+                    }
+                }
+            }
+        }
+        members
+    }
+
     /// When a `.pyi` stub only covers a subset of a `.py` file's public
     /// symbols, add the uncovered symbols from the `.py` so that completeness
     /// metrics reflect the full module interface.
@@ -1700,27 +1815,29 @@ impl ReportArgs {
         py_functions: Vec<Function>,
         py_variables: Vec<Variable>,
         py_classes: Vec<ReportClass>,
+        stub_class_members: &SmallSet<String>,
     ) {
-        let stub_func_names: SmallSet<String> =
-            stub_functions.iter().map(|f| f.name.clone()).collect();
+        // Dedupe py-side symbols against all stub-side names regardless of kind, so a name defined
+        // as a function or class in the stub isn't re-added as an untyped attr by a .py re-export.
+        let stub_names: SmallSet<String> = stub_functions
+            .iter()
+            .map(|f| &f.name)
+            .chain(stub_variables.iter().map(|v| &v.name))
+            .chain(stub_classes.iter().map(|c| &c.name))
+            .cloned()
+            .collect();
         for py_func in py_functions {
-            if !stub_func_names.contains(&py_func.name) {
+            if !stub_names.contains(&py_func.name) && !stub_class_members.contains(&py_func.name) {
                 stub_functions.push(py_func);
             }
         }
-
-        let stub_var_names: SmallSet<String> =
-            stub_variables.iter().map(|v| v.name.clone()).collect();
         for py_var in py_variables {
-            if !stub_var_names.contains(&py_var.name) {
+            if !stub_names.contains(&py_var.name) && !stub_class_members.contains(&py_var.name) {
                 stub_variables.push(py_var);
             }
         }
-
-        let stub_class_names: SmallSet<String> =
-            stub_classes.iter().map(|c| c.name.clone()).collect();
         for py_class in py_classes {
-            if !stub_class_names.contains(&py_class.name) {
+            if !stub_names.contains(&py_class.name) {
                 stub_classes.push(py_class);
             }
         }
@@ -1944,9 +2061,16 @@ impl ReportArgs {
             {
                 let line_count = module.lined_buffer().line_index().line_count();
                 let exports = transaction.get_exports(handle);
+                let dunder_all = Self::collect_dunder_all(transaction, handle);
                 let tco_classes = Self::collect_type_check_only_classes(&bindings);
-                let mut functions =
-                    Self::parse_functions(&module, &bindings, &answers, &exports, &tco_classes);
+                let mut functions = Self::parse_functions(
+                    &module,
+                    &bindings,
+                    &answers,
+                    &exports,
+                    &dunder_all,
+                    &tco_classes,
+                );
                 Self::merge_overloads(&mut functions);
                 let mut classes = Self::parse_classes(
                     &module,
@@ -1957,7 +2081,13 @@ impl ReportArgs {
                     &tco_classes,
                 );
                 let mut variables = Self::parse_variables(
-                    &module, &bindings, &answers, &exports, &functions, &classes,
+                    &module,
+                    &bindings,
+                    &answers,
+                    &exports,
+                    &dunder_all,
+                    &functions,
+                    &classes,
                 );
                 variables.extend(Self::parse_instance_attrs(
                     &module,
@@ -1974,12 +2104,14 @@ impl ReportArgs {
                     && let Some(py_answers) = transaction.get_answers(py_handle)
                 {
                     let py_exports = transaction.get_exports(py_handle);
+                    let py_dunder_all = Self::collect_dunder_all(transaction, py_handle);
                     let py_tco_classes = Self::collect_type_check_only_classes(&py_bindings);
                     let mut py_functions = Self::parse_functions(
                         &py_module,
                         &py_bindings,
                         &py_answers,
                         &py_exports,
+                        &py_dunder_all,
                         &py_tco_classes,
                     );
                     Self::merge_overloads(&mut py_functions);
@@ -1996,6 +2128,7 @@ impl ReportArgs {
                         &py_bindings,
                         &py_answers,
                         &py_exports,
+                        &py_dunder_all,
                         &py_functions,
                         &py_classes,
                     );
@@ -2005,6 +2138,14 @@ impl ReportArgs {
                         &py_answers,
                         &py_tco_classes,
                     ));
+                    let stub_class_members = Self::collect_class_members(
+                        &module,
+                        &bindings,
+                        &answers,
+                        transaction,
+                        handle,
+                        &tco_classes,
+                    );
                     Self::merge_uncovered_py_symbols(
                         &mut functions,
                         &mut variables,
@@ -2012,6 +2153,7 @@ impl ReportArgs {
                         py_functions,
                         py_variables,
                         py_classes,
+                        &stub_class_members,
                     );
                 }
 
@@ -2118,9 +2260,14 @@ mod tests {
 
     /// Build a `ModuleReport` from a checked-in Python test file using a custom `TestEnv`,
     /// mirroring the production pipeline in `run_inner`.
-    fn build_module_report_for_test_with_env(py_file: &str, mut env: TestEnv) -> ModuleReport {
-        let code = load_test_file(py_file);
-        env.add("test", &code);
+    fn build_module_report_for_test_with_env(file: &str, mut env: TestEnv) -> ModuleReport {
+        let code = load_test_file(file);
+        let module_path = format!(
+            "test.{}",
+            file.rsplit_once('.').map_or("py", |(_, ext)| ext)
+        );
+        env.add_with_path("test", &module_path, &code);
+
         let (state, handle_fn) = env
             .with_default_require_level(Require::Everything)
             .to_state();
@@ -2133,9 +2280,16 @@ mod tests {
         let exports = transaction.get_exports(&handle);
 
         let line_count = module.lined_buffer().line_index().line_count();
+        let dunder_all = ReportArgs::collect_dunder_all(&transaction, &handle);
         let tco_classes = ReportArgs::collect_type_check_only_classes(&bindings);
-        let mut functions =
-            ReportArgs::parse_functions(&module, &bindings, &answers, &exports, &tco_classes);
+        let mut functions = ReportArgs::parse_functions(
+            &module,
+            &bindings,
+            &answers,
+            &exports,
+            &dunder_all,
+            &tco_classes,
+        );
         ReportArgs::merge_overloads(&mut functions);
         let classes = ReportArgs::parse_classes(
             &module,
@@ -2146,7 +2300,13 @@ mod tests {
             &tco_classes,
         );
         let mut variables = ReportArgs::parse_variables(
-            &module, &bindings, &answers, &exports, &functions, &classes,
+            &module,
+            &bindings,
+            &answers,
+            &exports,
+            &dunder_all,
+            &functions,
+            &classes,
         );
         variables.extend(ReportArgs::parse_instance_attrs(
             &module,
@@ -2158,7 +2318,7 @@ mod tests {
 
         ReportArgs::build_module_report(
             "test".to_owned(),
-            "test.py".to_owned(),
+            module_path,
             "test",
             line_count,
             &functions,
@@ -2214,9 +2374,16 @@ mod tests {
         let exports = pyi_txn.get_exports(&pyi_handle);
 
         let line_count = module.lined_buffer().line_index().line_count();
+        let dunder_all = ReportArgs::collect_dunder_all(&pyi_txn, &pyi_handle);
         let tco_classes = ReportArgs::collect_type_check_only_classes(&bindings);
-        let mut functions =
-            ReportArgs::parse_functions(&module, &bindings, &answers, &exports, &tco_classes);
+        let mut functions = ReportArgs::parse_functions(
+            &module,
+            &bindings,
+            &answers,
+            &exports,
+            &dunder_all,
+            &tco_classes,
+        );
         ReportArgs::merge_overloads(&mut functions);
         let mut classes = ReportArgs::parse_classes(
             &module,
@@ -2227,7 +2394,13 @@ mod tests {
             &tco_classes,
         );
         let mut variables = ReportArgs::parse_variables(
-            &module, &bindings, &answers, &exports, &functions, &classes,
+            &module,
+            &bindings,
+            &answers,
+            &exports,
+            &dunder_all,
+            &functions,
+            &classes,
         );
         variables.extend(ReportArgs::parse_instance_attrs(
             &module,
@@ -2250,12 +2423,14 @@ mod tests {
         let py_answers = py_txn.get_answers(&py_handle).unwrap();
         let py_exports = py_txn.get_exports(&py_handle);
 
+        let py_dunder_all = ReportArgs::collect_dunder_all(&py_txn, &py_handle);
         let py_tco_classes = ReportArgs::collect_type_check_only_classes(&py_bindings);
         let mut py_functions = ReportArgs::parse_functions(
             &py_module,
             &py_bindings,
             &py_answers,
             &py_exports,
+            &py_dunder_all,
             &py_tco_classes,
         );
         ReportArgs::merge_overloads(&mut py_functions);
@@ -2272,6 +2447,7 @@ mod tests {
             &py_bindings,
             &py_answers,
             &py_exports,
+            &py_dunder_all,
             &py_functions,
             &py_classes,
         );
@@ -2283,6 +2459,14 @@ mod tests {
         ));
 
         // Merge uncovered symbols from .py into the stub report
+        let stub_class_members = ReportArgs::collect_class_members(
+            &module,
+            &bindings,
+            &answers,
+            &pyi_txn,
+            &pyi_handle,
+            &tco_classes,
+        );
         ReportArgs::merge_uncovered_py_symbols(
             &mut functions,
             &mut variables,
@@ -2290,6 +2474,7 @@ mod tests {
             py_functions,
             py_variables,
             py_classes,
+            &stub_class_members,
         );
 
         ReportArgs::build_module_report(
@@ -2314,6 +2499,12 @@ mod tests {
     fn test_report_variables() {
         let report = build_module_report_for_test("variables.py");
         compare_snapshot("variables.expected.json", &report);
+    }
+
+    #[test]
+    fn test_report_multi_target_aliases() {
+        let report = build_module_report_for_test("multi_target_aliases.py");
+        compare_snapshot("multi_target_aliases.expected.json", &report);
     }
 
     #[test]
@@ -2352,6 +2543,27 @@ mod tests {
     fn test_report_partial_stub() {
         let report = build_stub_module_report("partial_stub.pyi", "partial_stub.py");
         compare_snapshot("partial_stub.expected.json", &report);
+    }
+
+    /// gh-3524: stub functions/classes must not be re-added as untyped attrs by .py re-exports.
+    #[test]
+    fn test_report_stub_reexport() {
+        let report = build_stub_module_report("stub_reexport.pyi", "stub_reexport.py");
+        compare_snapshot("stub_reexport.expected.json", &report);
+    }
+
+    /// gh-3519: don't double-count methods whose stub coverage is inherited.
+    #[test]
+    fn test_report_inherited_method_via_stub() {
+        let report =
+            build_stub_module_report("stub_inherited_methods.pyi", "stub_inherited_methods.py");
+        compare_snapshot("stub_inherited_methods.expected.json", &report);
+    }
+
+    #[test]
+    fn test_report_stub_class_attrs() {
+        let report = build_module_report_for_test("stub_class_attrs.pyi");
+        compare_snapshot("stub_class_attrs.expected.json", &report);
     }
 
     /// Stubs-only packages: .py discovered via site-package-path, merged like co-located stubs.
@@ -2726,6 +2938,28 @@ mod tests {
         compare_snapshot("private_filtering.expected.json", &report);
     }
 
+    /// Leading-underscore names listed in `__all__` are part of the public API (issue #3578).
+    #[test]
+    fn test_report_private_in_all() {
+        let report = build_module_report_for_test("private_in_all.py");
+        compare_snapshot("private_in_all.expected.json", &report);
+    }
+
+    /// CPython-injected module globals are excluded even when control flow
+    /// wraps them in Phi bindings (issue #3505).
+    #[test]
+    fn test_report_implicit_module_globals() {
+        let report = build_module_report_for_test("implicit_module_globals.py");
+        compare_snapshot("implicit_module_globals.expected.json", &report);
+    }
+
+    /// Toplevel names removed by `del` must not appear in the report (issue #3576).
+    #[test]
+    fn test_report_del_module_level() {
+        let report = build_module_report_for_test("del_module_level.py");
+        compare_snapshot("del_module_level.expected.json", &report);
+    }
+
     /// --module name override: entity counts (n_functions vs n_methods) must
     /// be correct even when the output module name differs from the derived name.
     #[test]
@@ -2845,9 +3079,16 @@ def g(x: int) -> int:
         let answers = transaction.get_answers(&handle).unwrap();
         let exports = transaction.get_exports(&handle);
 
+        let dunder_all = ReportArgs::collect_dunder_all(&transaction, &handle);
         let tco_classes = ReportArgs::collect_type_check_only_classes(&bindings);
-        let functions =
-            ReportArgs::parse_functions(&module, &bindings, &answers, &exports, &tco_classes);
+        let functions = ReportArgs::parse_functions(
+            &module,
+            &bindings,
+            &answers,
+            &exports,
+            &dunder_all,
+            &tco_classes,
+        );
 
         // Only g should be reported; f is excluded due to @no_type_check.
         assert_eq!(functions.len(), 1);
@@ -2868,7 +3109,7 @@ def g(x: int) -> int:
 
     #[test]
     fn test_is_fqn_public() {
-        let fqns: HashSet<String> = ["pkg.Foo", "pkg.bar"]
+        let fqns: HashSet<String> = ["pkg.Foo", "pkg.bar", "pkg._explicit"]
             .into_iter()
             .map(String::from)
             .collect();
@@ -2877,6 +3118,8 @@ def g(x: int) -> int:
         assert!(public("pkg.bar"));
         assert!(public("pkg.Foo.method")); // class member of a public class
         assert!(public("pkg.Foo.Inner.attr"));
+        // Private name directly listed (e.g. via __all__) is public.
+        assert!(public("pkg._explicit"));
         assert!(!public("other.Foo"));
         assert!(!public("pkg.Baz"));
         assert!(!public("pkg.Baz.method"));
